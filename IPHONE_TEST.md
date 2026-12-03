@@ -15,6 +15,14 @@ The GitHub Actions artifact must contain:
 
 The workflow verifies that both the main iSH executable and the File Provider extension are arm64-only and that the app is unsigned. The IPA must be signed with a valid Apple development/distribution identity before iOS will install it.
 
+Before signing, verify the downloaded IPA against its companion checksum on a Mac:
+
+```sh
+shasum -a 256 -c CJ-Netlink-iSH-unsigned.ipa.sha256
+```
+
+Keep the build-info file with your test results. A successful historical workflow does not guarantee that its artifact is still downloadable: candidates are retained for 14 days. If expired, run the iPhone Candidate workflow on the CJ-Netlink branch again and record the new commit.
+
 ## First launch
 
 After signing and installing the candidate on an iPhone:
@@ -44,6 +52,13 @@ ip addr
 ip link
 ip -4 route
 ip -6 route
+ip -4 route show table local
+ip -4 route show table main
+ip -6 route show table local
+ip -6 route show table main
+ip -4 rule
+ip -6 rule
+ip neigh
 ip route get 1.1.1.1
 ip route get 127.0.0.1
 ip -6 route get ::1
@@ -65,7 +80,9 @@ Expected behavior:
 - `ip addr` and `ip link` complete without Netlink or ioctl compatibility errors.
 - IPv4 and IPv6 route dumps do not mix address families.
 - Route lookups return the queried destination plus a usable `dev` and `src` where a route exists.
-- Loopback lookups resolve through `lo`.
+- Loopback lookups resolve through `lo`; loopback local routes belong to the local table, not the main table.
+- Policy-rule dumps show the baseline local/main rules (and IPv4 default rule). Neighbor dumps may be empty because iOS does not expose a Linux neighbor table.
+- Repeat the same commands on Wi-Fi and cellular; record failures separately rather than assuming both transports behave identically. Redact public IP addresses and other identifying network details before sharing logs.
 
 ## Nmap interface and TCP-connect smoke test
 
