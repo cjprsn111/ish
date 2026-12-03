@@ -32,6 +32,7 @@ concurrency:
 
 jobs:
   build-unsigned-iphone-candidate:
+    if: github.ref == 'refs/heads/CJ-Netlink'
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -136,4 +137,4 @@ jobs:
             CJ_KALI_STATUS.sh
             CJ_NMAP_WRAPPER.sh
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
