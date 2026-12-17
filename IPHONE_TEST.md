@@ -21,7 +21,7 @@ Before signing, verify the downloaded IPA against its companion checksum on a Ma
 shasum -a 256 -c CJ-Netlink-iSH-unsigned.ipa.sha256
 ```
 
-Keep the build-info file with your test results. A successful historical workflow does not guarantee that its artifact is still downloadable: candidates are retained for 14 days. If expired, run the iPhone Candidate workflow on the CJ-Netlink branch again and record the new commit.
+Keep the build-info file with your test results. A successful historical workflow does not guarantee that its artifact is still downloadable: candidates are retained for 30 days. If expired, obtain a fresh successful iPhone Candidate run on the CJ-Netlink branch and record its commit. Green CI is not a substitute for physical iPhone validation.
 
 ## First launch
 
