@@ -12,6 +12,7 @@
 #ifdef __APPLE__
 #include <net/if_dl.h>
 #include <sys/sysctl.h>
+#include "fs/darwin_route_sockaddr.h"
 #else
 #include <linux/if_link.h>
 #include <netpacket/packet.h>
@@ -551,7 +552,6 @@ static int netlink_probe_route(uint8_t fake_family, const void *dst,
 #define DARWIN_RTF_HOST 0x4
 #define DARWIN_RTAX_DST 0
 #define DARWIN_RTAX_GATEWAY 1
-#define DARWIN_RTAX_MAX 8
 
 struct darwin_rt_metrics {
     uint32_t locks;
@@ -583,8 +583,6 @@ struct darwin_rt_msghdr {
     struct darwin_rt_metrics metrics;
 };
 
-#define ROUTE_SA_ROUNDUP(len) ((len) > 0 ? (1 + (((len) - 1) | (sizeof(long) - 1))) : sizeof(long))
-
 static int netlink_host_default_gateway(uint8_t fake_family, unsigned ifindex,
         uint8_t *gateway) {
     int family = fake_family == AF_INET_ ? AF_INET :
@@ -607,11 +605,17 @@ static int netlink_host_default_gateway(uint8_t fake_family, unsigned ifindex,
     }
 
     int result = _ENOENT;
-    for (uint8_t *p = buf; p + sizeof(struct darwin_rt_msghdr) <= buf + len; ) {
-        struct darwin_rt_msghdr *rtm = (void *) p;
-        if (rtm->msglen < sizeof(*rtm) || p + rtm->msglen > buf + len)
+    const uint8_t *p = buf;
+    size_t remaining = len;
+    while (remaining >= sizeof(struct darwin_rt_msghdr)) {
+        struct darwin_rt_msghdr header;
+        memcpy(&header, p, sizeof(header));
+        const struct darwin_rt_msghdr *rtm = &header;
+        if (rtm->msglen < sizeof(*rtm) || rtm->msglen > remaining)
             break;
+        const uint8_t *addr_data = p + sizeof(*rtm);
         p += rtm->msglen;
+        remaining -= rtm->msglen;
 
         if (rtm->version != DARWIN_RTM_VERSION ||
                 (rtm->flags & DARWIN_RTF_GATEWAY) == 0 ||
@@ -619,50 +623,23 @@ static int netlink_host_default_gateway(uint8_t fake_family, unsigned ifindex,
                 (ifindex != 0 && rtm->index != ifindex))
             continue;
 
-        struct sockaddr *addrs[DARWIN_RTAX_MAX] = {};
-        struct sockaddr *sa = (void *) (rtm + 1);
-        uint8_t *end = (uint8_t *) rtm + rtm->msglen;
-        for (int i = 0; i < DARWIN_RTAX_MAX; i++) {
-            if ((rtm->addrs & (1 << i)) == 0)
-                continue;
-            if ((uint8_t *) sa + 2 > end)
-                break;
-            addrs[i] = sa;
-            size_t step = ROUTE_SA_ROUNDUP(sa->sa_len);
-            if (step == 0 || (uint8_t *) sa + step > end) {
-                sa = NULL;
-                break;
-            }
-            sa = (void *) ((uint8_t *) sa + step);
-        }
-        if (sa == NULL || addrs[DARWIN_RTAX_DST] == NULL ||
-                addrs[DARWIN_RTAX_GATEWAY] == NULL)
+        const uint8_t *addrs[DARWIN_ROUTE_ADDR_MAX];
+        if (!darwin_route_sockaddrs(addr_data, rtm->msglen - sizeof(*rtm),
+                    (uint32_t) rtm->addrs, addrs))
             continue;
 
-        bool is_default = false;
-        if (family == AF_INET &&
-                addrs[DARWIN_RTAX_DST]->sa_family == AF_INET &&
-                addrs[DARWIN_RTAX_GATEWAY]->sa_family == AF_INET) {
-            const struct sockaddr_in *dst = (const void *) addrs[DARWIN_RTAX_DST];
-            const struct sockaddr_in *gw = (const void *) addrs[DARWIN_RTAX_GATEWAY];
-            is_default = dst->sin_addr.s_addr == INADDR_ANY;
-            if (is_default) {
-                memcpy(gateway, &gw->sin_addr, 4);
-                result = 0;
-                break;
-            }
-        } else if (family == AF_INET6 &&
-                addrs[DARWIN_RTAX_DST]->sa_family == AF_INET6 &&
-                addrs[DARWIN_RTAX_GATEWAY]->sa_family == AF_INET6) {
-            const struct sockaddr_in6 *dst = (const void *) addrs[DARWIN_RTAX_DST];
-            const struct sockaddr_in6 *gw = (const void *) addrs[DARWIN_RTAX_GATEWAY];
-            static const struct in6_addr zero = IN6ADDR_ANY_INIT;
-            is_default = memcmp(&dst->sin6_addr, &zero, sizeof(zero)) == 0;
-            if (is_default) {
-                memcpy(gateway, &gw->sin6_addr, 16);
-                result = 0;
-                break;
-            }
+        size_t offset = family == AF_INET ? offsetof(struct sockaddr_in, sin_addr) :
+                        offsetof(struct sockaddr_in6, sin6_addr);
+        size_t addr_len = family == AF_INET ? sizeof(struct in_addr) :
+                          sizeof(struct in6_addr);
+        if (!darwin_route_has_address(addrs[DARWIN_RTAX_DST], family, offset, addr_len) ||
+                !darwin_route_has_address(addrs[DARWIN_RTAX_GATEWAY], family, offset, addr_len))
+            continue;
+        const uint8_t zero[16] = {};
+        if (memcmp(addrs[DARWIN_RTAX_DST] + offset, zero, addr_len) == 0) {
+            memcpy(gateway, addrs[DARWIN_RTAX_GATEWAY] + offset, addr_len);
+            result = 0;
+            break;
         }
     }
 
