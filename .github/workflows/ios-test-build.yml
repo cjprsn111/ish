@@ -3,7 +3,7 @@ name: CJ-Netlink iPhone Candidate
 on:
   workflow_dispatch:
   push:
-    branches: [CJ-Netlink]
+    branches: [CJ-Netlink, CJ-Netlink-validation]
     paths:
       - 'app/**'
       - 'asbestos/**'
@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   build-unsigned-iphone-candidate:
-    if: github.ref == 'refs/heads/CJ-Netlink'
+    if: github.ref == 'refs/heads/CJ-Netlink' || github.ref == 'refs/heads/CJ-Netlink-validation'
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -110,7 +110,7 @@ jobs:
           /usr/bin/zip -qry CJ-Netlink-iSH-unsigned.ipa Payload
 
           {
-            echo "branch=CJ-Netlink"
+            echo "branch=${GITHUB_REF_NAME}"
             echo "commit=${GITHUB_SHA}"
             echo "build_type=unsigned iphoneos arm64"
             echo "main_architectures=$(xcrun lipo -archs "$APP/iSH")"

@@ -2,7 +2,7 @@ name: Netlink E2E
 
 on:
   push:
-    branches: [CJ-Netlink]
+    branches: [CJ-Netlink, CJ-Netlink-validation]
   workflow_dispatch:
 
 concurrency:
@@ -26,6 +26,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld libarchive-dev wget
           pip3 install meson ninja
+
+      - name: Verify Darwin routing sockaddr parser
+        run: |
+          set -euo pipefail
+          for cc in gcc clang; do
+            "$cc" -I. -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined tests/darwin_route_sockaddr.c -o "/tmp/darwin-route-$cc"
+            "/tmp/darwin-route-$cc"
+          done
 
       - name: Build iSH command-line emulator
         run: |
