@@ -1091,12 +1091,18 @@ static int netlink_build_route_query(struct netlink_builder *b,
         // A final attribute may omit its trailing alignment padding.
         off += NL_ALIGN(attr->len);
     }
-    if (req->dst_len > addr_len * 8 || (req->dst_len != 0 && !have_dst) ||
-            req->src_len > addr_len * 8 || (req->src_len != 0 && !have_src))
+    // Point lookups describe individual addresses, not network prefixes
+    // or an arbitrary requested routing table. Match Linux strict
+    // route-get header validation rather than silently inventing a result.
+    if ((req->dst_len != 0 && req->dst_len != addr_len * 8) ||
+            (req->src_len != 0 && req->src_len != addr_len * 8) ||
+            have_dst != (req->dst_len != 0) ||
+            have_src != (req->src_len != 0) ||
+            req->table != 0 || req->protocol != 0 ||
+            req->scope != 0 || req->type != 0)
         return _EINVAL;
     // A local UDP probe cannot represent a forwarded packet's ingress.
-    // Likewise, source prefixes are not exact local socket addresses.
-    if (requested_iif != 0 || (have_src && req->src_len != addr_len * 8))
+    if (requested_iif != 0)
         return _EOPNOTSUPP;
     // The default probe cannot evaluate Linux firewall marks, non-default
     // traffic classes, or return the full matched FIB entry. Do not silently
