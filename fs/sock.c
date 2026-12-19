@@ -23,6 +23,7 @@
 #include "fs/path.h"
 #include "fs/real.h"
 #include "fs/sock.h"
+#include "fs/poll.h"
 #include "debug.h"
 
 #define SOCKET_TYPE_MASK 0xf
@@ -112,84 +113,291 @@ static int netlink_add_attr(struct netlink_builder *b, size_t start,
     return 0;
 }
 
-// The pending reply lives in struct fd, so it is shared by every descriptor
-// that refers to the socket (dup, fork, and threads sharing a file table).
-// All access to netlink_response/_len/_pending goes through fd->lock. Guest
-// memory is never touched while the lock is held: readers take a private
-// snapshot first and copy it out afterwards.
-static void netlink_clear_response(struct fd *fd) {
-    lock(&fd->lock);
-    void *old = fd->socket.netlink_response;
-    fd->socket.netlink_response = NULL;
-    fd->socket.netlink_response_len = 0;
-    fd->socket.netlink_pending = 0;
-    unlock(&fd->lock);
-    free(old);
+// Receive side of a virtual Netlink socket.
+//
+// Replies are queued as datagrams, like skbs on a Linux netlink socket:
+//  - every non-multipart message (doit reply, NLMSG_ERROR/ACK) is its own
+//    datagram;
+//  - multipart dump messages are packed into datagrams of at most
+//    NETLINK_DUMP_CHUNK bytes, and NLMSG_DONE is its own final datagram.
+// Linux generates a dump lazily, one datagram per receive, so a dump's later
+// datagrams wait in a backlog and are released one per successful receive.
+// That reproduces Linux ordering (an ACK for a later request arrives before
+// the dump's NLMSG_DONE) and its -EBUSY for a second dump started before the
+// first has finished.
+//
+// The queue lives in struct fd and is shared by every descriptor that refers
+// to the socket (dup, fork, threads), so it is guarded by fd->lock. Guest
+// memory is never touched with the lock held.
+struct netlink_dgram {
+    struct netlink_dgram *next;
+    size_t len;
+    uint8_t data[];
+};
+
+// Linux sizes a dump's first skb as NLMSG_GOODSIZE, just under one page.
+// 4096 keeps every datagram within a page-sized receive buffer (libmnl's
+// MNL_SOCKET_BUFFER_SIZE, BusyBox's 8 KiB buffer).
+#define NETLINK_DUMP_CHUNK 4096
+// Largest request accepted in one send. Linux limits this to the send
+// buffer (about 208 KiB by default) and fails larger sends with EMSGSIZE.
+#define NETLINK_SEND_MAX (1024 * 1024)
+// Default Linux rmem budget (net.core.rmem_default) and an approximation of
+// per-skb truesize overhead, so about 256 small replies fit, as on Linux.
+#define NETLINK_RCVBUF 212992
+#define NETLINK_DGRAM_OVERHEAD 768
+
+static size_t netlink_dgram_cost(const struct netlink_dgram *d) {
+    return d->len + NETLINK_DGRAM_OVERHEAD;
 }
 
-static bool netlink_has_response(struct fd *fd) {
-    lock(&fd->lock);
-    bool pending = fd->socket.netlink_pending &&
-        fd->socket.netlink_response != NULL;
-    unlock(&fd->lock);
-    return pending;
+static struct netlink_dgram *netlink_dgram_new(const void *data, size_t len) {
+    struct netlink_dgram *d = malloc(sizeof(*d) + len);
+    if (d == NULL)
+        return NULL;
+    d->next = NULL;
+    d->len = len;
+    memcpy(d->data, data, len);
+    return d;
 }
 
-// Returns the full length of the pending datagram and stores a buffer owned by
-// the caller in *out. Without peek the datagram is detached from the socket,
-// as Linux consumes a datagram even when copying it out fails. With peek only
-// the first `want` bytes are copied and the datagram stays queued.
-static ssize_t netlink_snapshot_response(struct fd *fd, size_t want, bool peek,
-        void **out) {
+static void netlink_dgram_free_list(struct netlink_dgram *d) {
+    while (d != NULL) {
+        struct netlink_dgram *next = d->next;
+        free(d);
+        d = next;
+    }
+}
+
+// Requires fd->lock.
+static void netlink_queue_append_locked(struct fd *fd, struct netlink_dgram *d) {
+    d->next = NULL;
+    if (fd->socket.netlink_queue_tail != NULL)
+        fd->socket.netlink_queue_tail->next = d;
+    else
+        fd->socket.netlink_queue = d;
+    fd->socket.netlink_queue_tail = d;
+    fd->socket.netlink_queue_cost += netlink_dgram_cost(d);
+}
+
+// Requires fd->lock. Mirrors the netlink_dump() call at the end of Linux
+// netlink_recvmsg(): after a successful receive, the next dump datagram is
+// produced if the queue is at most half full.
+static void netlink_release_dump_locked(struct fd *fd) {
+    struct netlink_dgram *d = fd->socket.netlink_dump_backlog;
+    if (d == NULL || fd->socket.netlink_queue_cost > NETLINK_RCVBUF / 2)
+        return;
+    fd->socket.netlink_dump_backlog = d->next;
+    netlink_queue_append_locked(fd, d);
+}
+
+static void netlink_clear_queue(struct fd *fd) {
     lock(&fd->lock);
-    if (!fd->socket.netlink_pending || fd->socket.netlink_response == NULL) {
+    struct netlink_dgram *queue = fd->socket.netlink_queue;
+    struct netlink_dgram *backlog = fd->socket.netlink_dump_backlog;
+    fd->socket.netlink_queue = fd->socket.netlink_queue_tail = NULL;
+    fd->socket.netlink_dump_backlog = NULL;
+    fd->socket.netlink_queue_cost = 0;
+    fd->socket.netlink_error = 0;
+    unlock(&fd->lock);
+    netlink_dgram_free_list(queue);
+    netlink_dgram_free_list(backlog);
+}
+
+static int netlink_poll_events(struct fd *fd) {
+    lock(&fd->lock);
+    int events = POLLOUT;
+    if (fd->socket.netlink_queue != NULL)
+        events |= POLLIN;
+    if (fd->socket.netlink_error != 0)
+        events |= POLLERR;
+    unlock(&fd->lock);
+    return events;
+}
+
+// Linux autobinds an unbound netlink socket on its first send, to the
+// sender's thread group ID. getsockname() reports 0 until then.
+static void netlink_autobind(struct fd *fd) {
+    lock(&fd->lock);
+    if (fd->socket.netlink_pid == 0)
+        fd->socket.netlink_pid = current->tgid;
+    unlock(&fd->lock);
+}
+
+// Takes the next datagram for a receive call, honouring MSG_PEEK.
+// Empty receives currently return EAGAIN even on blocking sockets: the
+// descriptor lookup does not yet retain a reference across a sleeping syscall.
+// Returns the datagram's full length and stores in *out a datagram owned by the caller:
+// the dequeued one, or for MSG_PEEK a copy of its first `want` bytes. A
+// pending socket error (ENOBUFS after an overrun) is reported first, once.
+// As on Linux, a consumed datagram is gone even if copying it out fails.
+static ssize_t netlink_receive(struct fd *fd, int flags, size_t want,
+        struct netlink_dgram **out) {
+    bool peek = (flags & MSG_PEEK_) != 0;
+    lock(&fd->lock);
+    if (fd->socket.netlink_error != 0) {
+        int err = fd->socket.netlink_error;
+        fd->socket.netlink_error = 0;
+        unlock(&fd->lock);
+        return err;
+    }
+    if (fd->socket.netlink_queue == NULL) {
         unlock(&fd->lock);
         return _EAGAIN;
     }
-    size_t len = fd->socket.netlink_response_len;
-    void *data;
+
+    struct netlink_dgram *head = fd->socket.netlink_queue;
+    size_t len = head->len;
+    struct netlink_dgram *d;
     if (peek) {
         size_t copy_len = want < len ? want : len;
-        data = malloc(copy_len != 0 ? copy_len : 1);
-        if (data == NULL) {
+        d = malloc(sizeof(*d) + copy_len);
+        if (d == NULL) {
             unlock(&fd->lock);
             return _ENOMEM;
         }
-        memcpy(data, fd->socket.netlink_response, copy_len);
+        d->next = NULL;
+        d->len = copy_len;
+        memcpy(d->data, head->data, copy_len);
     } else {
-        data = fd->socket.netlink_response;
-        fd->socket.netlink_response = NULL;
-        fd->socket.netlink_response_len = 0;
-        fd->socket.netlink_pending = 0;
+        d = head;
+        fd->socket.netlink_queue = head->next;
+        if (fd->socket.netlink_queue == NULL)
+            fd->socket.netlink_queue_tail = NULL;
+        fd->socket.netlink_queue_cost -= netlink_dgram_cost(head);
+        d->next = NULL;
     }
+    netlink_release_dump_locked(fd);
     unlock(&fd->lock);
-    *out = data;
+    *out = d;
     return (ssize_t) len;
 }
 
-static int netlink_commit_response(struct fd *fd, struct netlink_builder *b) {
-    // Linux route-netlink replies come from kernel pid 0 in sockaddr_nl, but
-    // nlmsg_pid identifies the destination port ID. BusyBox/iproute2 checks
-    // that this matches the value returned by getsockname().
-    size_t off = 0;
-    while (off + sizeof(struct nlmsghdr_) <= b->len) {
-        struct nlmsghdr_ *hdr = (void *) (b->data + off);
-        if (hdr->len < sizeof(*hdr) || off + hdr->len > b->len)
+// Splits a built reply into datagrams (see the comment above struct
+// netlink_dgram) and stamps each message's nlmsg_pid with the destination
+// port ID, which BusyBox/iproute2 compare with getsockname(). Linux sends
+// replies from kernel port 0 in sockaddr_nl.
+static int netlink_split_reply(struct fd *fd, struct netlink_builder *b,
+        struct netlink_dgram **list) {
+    lock(&fd->lock);
+    uint32_t pid = fd->socket.netlink_pid;
+    unlock(&fd->lock);
+
+    struct netlink_dgram *head = NULL, **tail = &head;
+    size_t off = 0, chunk_start = 0, chunk_len = 0;
+    for (;;) {
+        bool have_msg = off + sizeof(struct nlmsghdr_) <= b->len;
+        struct nlmsghdr_ *hdr = have_msg ? (void *) (b->data + off) : NULL;
+        if (hdr != NULL && (hdr->len < sizeof(*hdr) || off + hdr->len > b->len))
+            hdr = NULL;
+        size_t msg_len = hdr != NULL ? NL_ALIGN(hdr->len) : 0;
+        if (hdr != NULL && off + msg_len > b->len)
+            msg_len = b->len - off;
+        bool packable = hdr != NULL && (hdr->flags & NLM_F_MULTI_) &&
+            hdr->type != NLMSG_DONE_;
+
+        // Flush the pending multipart chunk before a message that does not
+        // belong in it or would overflow it, and at the end.
+        if (chunk_len != 0 && (!packable ||
+                    chunk_len + msg_len > NETLINK_DUMP_CHUNK)) {
+            struct netlink_dgram *d = netlink_dgram_new(b->data + chunk_start,
+                    chunk_len);
+            if (d == NULL)
+                goto nomem;
+            *tail = d;
+            tail = &d->next;
+            chunk_len = 0;
+        }
+        if (hdr == NULL)
             break;
-        hdr->pid = fd->socket.netlink_pid != 0
-            ? fd->socket.netlink_pid : (uint32_t) current->pid;
-        off += NL_ALIGN(hdr->len);
+
+        hdr->pid = pid;
+        if (packable) {
+            if (chunk_len == 0)
+                chunk_start = off;
+            chunk_len += msg_len;
+        } else {
+            struct netlink_dgram *d = netlink_dgram_new(hdr, msg_len);
+            if (d == NULL)
+                goto nomem;
+            *tail = d;
+            tail = &d->next;
+        }
+        off += msg_len;
+    }
+    *list = head;
+    return 0;
+
+nomem:
+    netlink_dgram_free_list(head);
+    return _ENOMEM;
+}
+
+static int netlink_add_error(struct netlink_builder *b,
+        const struct nlmsghdr_ *request, int error);
+
+// Queues the datagrams of one request's reply. `dump` marks the reply to a
+// successful NLM_F_DUMP request: its first datagram is queued now and the
+// rest wait in the backlog.
+static int netlink_enqueue_reply(struct fd *fd, struct netlink_dgram *list,
+        bool dump, const struct nlmsghdr_ *request) {
+    struct netlink_dgram *busy = NULL;
+    if (dump) {
+        // Built outside the lock in case it is needed: Linux refuses a dump
+        // while another one on the socket has not finished.
+        struct netlink_builder eb = {};
+        int err = netlink_add_error(&eb, request, _EBUSY);
+        if (err < 0) {
+            netlink_dgram_free_list(list);
+            return err;
+        }
+        err = netlink_split_reply(fd, &eb, &busy);
+        free(eb.data);
+        if (err < 0) {
+            netlink_dgram_free_list(list);
+            return err;
+        }
     }
 
+    struct netlink_dgram *drop = NULL;
     lock(&fd->lock);
-    void *old = fd->socket.netlink_response;
-    fd->socket.netlink_response = b->data;
-    fd->socket.netlink_response_len = b->len;
-    fd->socket.netlink_pending = b->len != 0;
+    if (dump && fd->socket.netlink_dump_backlog != NULL) {
+        drop = list;
+        list = busy;
+        busy = NULL;
+        dump = false;
+    }
+    if (dump) {
+        // Linux netlink_dump() does not start while the receive queue is
+        // full; the overrun is reported as ENOBUFS.
+        if (fd->socket.netlink_queue_cost >= NETLINK_RCVBUF) {
+            drop = list;
+            fd->socket.netlink_error = _ENOBUFS;
+        } else {
+            struct netlink_dgram *first = list;
+            fd->socket.netlink_dump_backlog = first->next;
+            netlink_queue_append_locked(fd, first);
+        }
+    } else {
+        // Unicast replies are dropped once the queue is over budget, and the
+        // receiver gets ENOBUFS, as with netlink_attachskb() on Linux.
+        while (list != NULL) {
+            struct netlink_dgram *d = list;
+            list = d->next;
+            if (fd->socket.netlink_queue_cost > NETLINK_RCVBUF) {
+                fd->socket.netlink_error = _ENOBUFS;
+                d->next = drop;
+                drop = d;
+            } else {
+                netlink_queue_append_locked(fd, d);
+            }
+        }
+    }
+    notify(&fd->cond);
     unlock(&fd->lock);
-    free(old);
-    b->data = NULL;
-    b->len = b->cap = 0;
+    poll_wakeup(fd, POLL_READ);
+    netlink_dgram_free_list(drop);
+    netlink_dgram_free_list(busy);
     return 0;
 }
 
@@ -207,10 +415,11 @@ static int netlink_add_done(struct netlink_builder *b, uint32_t seq) {
 
 static int netlink_add_error(struct netlink_builder *b,
         const struct nlmsghdr_ *request, int error) {
-    // Linux NLMSG_ERROR carries a signed errno followed by the header of the
-    // request that caused it. A zero errno is an ACK; negative values are
-    // normal Netlink errors such as -EOPNOTSUPP.
-    size_t payload_len = sizeof(int32_t) + sizeof(struct nlmsghdr_);
+    // Linux NLMSG_ERROR carries a signed errno followed by the request that
+    // caused it. A zero errno is an ACK and echoes only the request header;
+    // an error such as -EOPNOTSUPP echoes the whole request message.
+    size_t echo_len = error != 0 ? request->len : sizeof(*request);
+    size_t payload_len = sizeof(int32_t) + echo_len;
     size_t start = netlink_start_msg(b, NLMSG_ERROR_, 0, request->seq,
             payload_len);
     if (start == SIZE_MAX)
@@ -219,7 +428,7 @@ static int netlink_add_error(struct netlink_builder *b,
     uint8_t *payload = netlink_payload(b, start);
     int32_t nlerr = error;
     memcpy(payload, &nlerr, sizeof(nlerr));
-    memcpy(payload + sizeof(nlerr), request, sizeof(*request));
+    memcpy(payload + sizeof(nlerr), request, echo_len);
     return 0;
 }
 
@@ -1115,31 +1324,35 @@ static int netlink_build_rule_dump(struct netlink_builder *b, uint32_t seq,
     return 0;
 }
 
-static int netlink_handle_request(struct fd *fd, const void *data, size_t len) {
-    if (len < sizeof(struct nlmsghdr_))
-        return _EINVAL;
-    const struct nlmsghdr_ *request = data;
-    if (request->len < sizeof(*request) || request->len > len)
-        return _EINVAL;
+// Linux NLMSG_MIN_TYPE: types below it are control messages.
+#define NLMSG_MIN_TYPE_ 0x10
 
+// Builds and queues the reply to one validated message of a request.
+static int netlink_handle_message(struct fd *fd,
+        const struct nlmsghdr_ *request) {
+    const void *data = request;
+    size_t len = request->len;
     struct netlink_builder b = {};
 
-    // ss first prefers NETLINK_SOCK_DIAG and falls back to /proc/net/* when
-    // the kernel reports that socket diagnostics are unsupported. iOS has no
-    // Linux sock_diag API, but CJ-Netlink already exposes Linux-compatible
-    // procfs socket tables. Let the diagnostic socket open normally and return
-    // EOPNOTSUPP as a Netlink protocol error so iproute2 falls back silently
-    // instead of printing "Cannot open netlink socket: Invalid argument".
-    if (fd->socket.protocol == NETLINK_SOCK_DIAG_) {
-        int build_err = netlink_add_error(&b, request, _EOPNOTSUPP);
-        if (build_err < 0)
-            return build_err;
-        fd->socket.netlink_seq = request->seq;
-        return netlink_commit_response(fd, &b);
-    }
-
     int err;
-    switch (request->type) {
+    bool skipped = false;
+    if ((request->flags & NLM_F_REQUEST_) == 0 ||
+            request->type < NLMSG_MIN_TYPE_) {
+        // Like Linux netlink_rcv_skb(), only requests reach the protocol
+        // handler and control messages (NLMSG_NOOP, ...) are skipped; either
+        // is acknowledged when NLM_F_ACK asks for it.
+        skipped = true;
+        err = 0;
+    } else if (fd->socket.protocol == NETLINK_SOCK_DIAG_) {
+        // ss first prefers NETLINK_SOCK_DIAG and falls back to /proc/net/*
+        // when the kernel reports that socket diagnostics are unsupported.
+        // iOS has no Linux sock_diag API, but CJ-Netlink already exposes
+        // Linux-compatible procfs socket tables. Let the diagnostic socket
+        // open normally and return EOPNOTSUPP as a Netlink protocol error so
+        // iproute2 falls back silently instead of printing "Cannot open
+        // netlink socket: Invalid argument".
+        err = _EOPNOTSUPP;
+    } else switch (request->type) {
         case RTM_GETLINK_:
             err = netlink_build_links(&b, request->seq);
             if (err >= 0) err = netlink_add_done(&b, request->seq);
@@ -1230,6 +1443,10 @@ static int netlink_handle_request(struct fd *fd, const void *data, size_t len) {
             break;
     }
 
+    // A successful NLM_F_DUMP request starts a dump, which Linux never
+    // acknowledges; anything else gets NLMSG_ERROR on failure, or an ACK
+    // when NLM_F_ACK is set.
+    bool dump = !skipped && err >= 0 && (request->flags & NLM_F_DUMP_) != 0;
     if (err < 0) {
         // Once a valid Netlink request has reached the route family, Linux
         // reports protocol errors asynchronously with NLMSG_ERROR. Keep the
@@ -1240,26 +1457,58 @@ static int netlink_handle_request(struct fd *fd, const void *data, size_t len) {
         int build_err = netlink_add_error(&b, request, err);
         if (build_err < 0)
             return build_err;
-    } else if ((request->flags & NLM_F_ACK_) != 0 &&
-            (request->flags & NLM_F_DUMP_) == 0) {
+    } else if ((request->flags & NLM_F_ACK_) != 0 && !dump) {
         int build_err = netlink_add_error(&b, request, 0);
         if (build_err < 0) {
             free(b.data);
             return build_err;
         }
     }
-    fd->socket.netlink_seq = request->seq;
-    return netlink_commit_response(fd, &b);
+    if (b.len == 0)
+        return 0;
+
+    struct netlink_dgram *list;
+    int split_err = netlink_split_reply(fd, &b, &list);
+    free(b.data);
+    if (split_err < 0)
+        return split_err;
+    return netlink_enqueue_reply(fd, list, dump, request);
 }
 
+// Processes every message of one sendmsg/sendto/write, as Linux
+// netlink_rcv_skb() does: a trailing fragment shorter than a header, or a
+// message longer than what remains, ends processing silently. Only allocation
+// failure is reported to the sender.
+static int netlink_handle_request(struct fd *fd, const void *data, size_t len) {
+    netlink_autobind(fd);
+    if (len == 0)
+        return _ENODATA;
+    size_t off = 0;
+    while (len - off >= sizeof(struct nlmsghdr_)) {
+        const struct nlmsghdr_ *request =
+            (const void *) ((const uint8_t *) data + off);
+        if (request->len < sizeof(*request) || request->len > len - off)
+            break;
+        int err = netlink_handle_message(fd, request);
+        if (err < 0)
+            return err;
+        size_t step = NL_ALIGN(request->len);
+        if (step >= len - off)
+            break;
+        off += step;
+    }
+    return 0;
+}
+
+// The single copy-out path for read(): datagram semantics, excess discarded.
 static ssize_t netlink_take_response(struct fd *fd, void *buf, size_t size) {
-    void *response;
-    ssize_t response_len = netlink_snapshot_response(fd, size, false, &response);
+    struct netlink_dgram *d;
+    ssize_t response_len = netlink_receive(fd, 0, size, &d);
     if (response_len < 0)
         return response_len;
     size_t copy_len = size < (size_t) response_len ? size : (size_t) response_len;
-    memcpy(buf, response, copy_len);
-    free(response);
+    memcpy(buf, d->data, copy_len);
+    free(d);
     return copy_len;
 }
 
@@ -1599,8 +1848,11 @@ int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
             return _EFAULT;
         if (nl.family != AF_NETLINK_)
             return _EINVAL;
-        sock->socket.netlink_pid = nl.pid != 0 ? nl.pid : current->pid;
+        // Binding port ID 0 autobinds to the thread group ID, as on Linux.
+        lock(&sock->lock);
+        sock->socket.netlink_pid = nl.pid != 0 ? nl.pid : (uint32_t) current->tgid;
         sock->socket.netlink_groups = nl.groups;
+        unlock(&sock->lock);
         return 0;
     }
 
@@ -1772,11 +2024,13 @@ int_t sys_getsockname(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
         return _EFAULT;
 
     if (is_virtual_netlink(sock)) {
-        struct sockaddr_nl_ nl = {
-            .family = AF_NETLINK_,
-            .pid = sock->socket.netlink_pid != 0 ? sock->socket.netlink_pid : current->pid,
-            .groups = sock->socket.netlink_groups,
-        };
+        // An unbound socket reports port ID 0 until it is bound or autobound
+        // by its first send, as on Linux.
+        struct sockaddr_nl_ nl = {.family = AF_NETLINK_};
+        lock(&sock->lock);
+        nl.pid = sock->socket.netlink_pid;
+        nl.groups = sock->socket.netlink_groups;
+        unlock(&sock->lock);
         dword_t copy_len = sockaddr_len < sizeof(nl) ? sockaddr_len : sizeof(nl);
         if (user_write(sockaddr_addr, &nl, copy_len))
             return _EFAULT;
@@ -1901,8 +2155,10 @@ int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, a
         return _EBADF;
 
     if (is_virtual_netlink(sock)) {
-        if (len > 1024 * 1024)
-            return _EINVAL;
+        if (len > NETLINK_SEND_MAX)
+            return _EMSGSIZE;
+        if (len == 0)
+            return netlink_handle_request(sock, NULL, 0);
         void *request = malloc(len);
         if (request == NULL)
             return _ENOMEM;
@@ -1950,15 +2206,14 @@ int_t sys_recvfrom(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags,
         return _EBADF;
 
     if (is_virtual_netlink(sock)) {
-        void *response;
-        ssize_t snapshot = netlink_snapshot_response(sock, len,
-                (flags & MSG_PEEK_) != 0, &response);
-        if (snapshot < 0)
-            return snapshot;
-        size_t response_len = snapshot;
+        struct netlink_dgram *d;
+        ssize_t received = netlink_receive(sock, flags, len, &d);
+        if (received < 0)
+            return received;
+        size_t response_len = received;
         size_t copy_len = len < response_len ? len : response_len;
-        int fault = user_write(buffer_addr, response, copy_len);
-        free(response);
+        int fault = user_write(buffer_addr, d->data, copy_len);
+        free(d);
         if (fault)
             return _EFAULT;
         if (sockaddr_addr != 0 && sockaddr_len_addr != 0) {
@@ -2150,7 +2405,10 @@ int_t sys_getsockopt(fd_t sock_fd, dword_t level, dword_t option, addr_t value_a
         if (value_len != sizeof(dword_t))
             return _EINVAL;
         if (is_virtual_netlink(sock)) {
-            *(dword_t *) value = 0;
+            lock(&sock->lock);
+            *(dword_t *) value = -sock->socket.netlink_error;
+            sock->socket.netlink_error = 0;
+            unlock(&sock->lock);
         } else {
         int real_error;
         socklen_t real_error_len = sizeof(real_error);
@@ -2254,16 +2512,21 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
 
     if (is_virtual_netlink(sock)) {
         if (msg_fake.msg_iovlen == 0)
-            return 0;
+            return netlink_handle_request(sock, NULL, 0);
         struct iovec_ iov[msg_fake.msg_iovlen];
         if (user_get(msg_fake.msg_iov, iov))
             return _EFAULT;
         size_t total = 0;
         for (size_t i = 0; i < msg_fake.msg_iovlen; i++) {
-            if (iov[i].len > 1024 * 1024 - total)
+            // i386 iov_len is a compat_ssize_t to Linux: negative is EINVAL.
+            if (iov[i].len > INT32_MAX)
                 return _EINVAL;
+            if (iov[i].len > NETLINK_SEND_MAX - total)
+                return _EMSGSIZE;
             total += iov[i].len;
         }
+        if (total == 0)
+            return netlink_handle_request(sock, NULL, 0);
         uint8_t *request = malloc(total);
         if (request == NULL)
             return _ENOMEM;
@@ -2433,10 +2696,12 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
         return _EMSGSIZE;
 
     if (is_virtual_netlink(sock)) {
-        if (msg_fake.msg_iovlen == 0)
-            return netlink_has_response(sock) ? _EINVAL : _EAGAIN;
-        struct iovec_ iov[msg_fake.msg_iovlen];
-        if (user_get(msg_fake.msg_iov, iov))
+        // With no iovecs Linux still consumes the next datagram and reports
+        // it truncated.
+        struct iovec_ iov[msg_fake.msg_iovlen != 0 ? msg_fake.msg_iovlen : 1];
+        if (msg_fake.msg_iovlen != 0 &&
+                user_read(msg_fake.msg_iov, iov,
+                    sizeof(iov[0]) * msg_fake.msg_iovlen))
             return _EFAULT;
         size_t want = 0;
         for (size_t i = 0; i < msg_fake.msg_iovlen; i++) {
@@ -2448,12 +2713,11 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
             want = iov[i].len > SIZE_MAX - want ? SIZE_MAX : want + iov[i].len;
         }
 
-        void *response;
-        ssize_t snapshot = netlink_snapshot_response(sock, want,
-                (flags & MSG_PEEK_) != 0, &response);
-        if (snapshot < 0)
-            return snapshot;
-        size_t response_len = snapshot;
+        struct netlink_dgram *d;
+        ssize_t received = netlink_receive(sock, flags, want, &d);
+        if (received < 0)
+            return received;
+        size_t response_len = received;
         // A peek snapshot holds only the first `want` bytes; never scatter
         // more than the buffer actually contains.
         size_t available = (flags & MSG_PEEK_) && want < response_len
@@ -2462,14 +2726,14 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
         size_t off = 0;
         for (size_t i = 0; i < msg_fake.msg_iovlen && remaining != 0; i++) {
             size_t chunk = iov[i].len < remaining ? iov[i].len : remaining;
-            if (user_write(iov[i].base, (uint8_t *) response + off, chunk)) {
-                free(response);
+            if (user_write(iov[i].base, d->data + off, chunk)) {
+                free(d);
                 return _EFAULT;
             }
             off += chunk;
             remaining -= chunk;
         }
-        free(response);
+        free(d);
 
         if (msg_fake.msg_name != 0 && msg_fake.msg_namelen != 0) {
             struct sockaddr_nl_ nl = {.family = AF_NETLINK_};
@@ -2653,6 +2917,8 @@ static ssize_t sock_read(struct fd *fd, void *buf, size_t size) {
 
 static ssize_t sock_write(struct fd *fd, const void *buf, size_t size) {
     if (is_virtual_netlink(fd)) {
+        if (size > NETLINK_SEND_MAX)
+            return _EMSGSIZE;
         int err = netlink_handle_request(fd, buf, size);
         return err < 0 ? err : (ssize_t) size;
     }
@@ -2663,7 +2929,7 @@ static ssize_t sock_write(struct fd *fd, const void *buf, size_t size) {
 
 static int sock_poll(struct fd *fd) {
     if (is_virtual_netlink(fd))
-        return POLLOUT | (netlink_has_response(fd) ? POLLIN : 0);
+        return netlink_poll_events(fd);
     return realfs_poll(fd);
 }
 
@@ -2931,7 +3197,7 @@ out:
 
 static int sock_close(struct fd *fd) {
     if (is_virtual_netlink(fd)) {
-        netlink_clear_response(fd);
+        netlink_clear_queue(fd);
         return 0;
     }
 

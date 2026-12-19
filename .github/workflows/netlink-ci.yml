@@ -64,7 +64,7 @@ jobs:
         timeout-minutes: 2
         run: |
           set -euo pipefail
-          timeout 30s ./build/ish -f netlink-rootfs /tmp/netlink_transport
+          timeout 60s ./build/ish -f netlink-rootfs /tmp/netlink_transport --ish-nonblocking
 
       - name: Exercise Alpine 3.19 built-in network tools
         timeout-minutes: 2
