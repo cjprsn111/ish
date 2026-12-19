@@ -348,6 +348,10 @@ jobs:
           run_iproute2 link link
           run_iproute2 link-stats -s link
           run_iproute2 neigh neigh
+          run_iproute2 nexthop nexthop list
+          run_iproute2 nexthop-v4 -4 nexthop list
+          run_iproute2 nexthop-v6 -6 nexthop list
+          run_iproute2 nexthop-bucket nexthop bucket list
           run_iproute2 rule-v4 -4 rule
           run_iproute2 rule-v6 -6 rule
           run_iproute2 route route
@@ -386,6 +390,14 @@ jobs:
           echo 'PASS: iproute2 link statistics view completes with named interfaces'
           test -f iproute2-neigh.txt
           echo 'PASS: iproute2 neighbor-table dump completed'
+          for probe in nexthop nexthop-v4 nexthop-v6 nexthop-bucket; do
+            test ! -s "iproute2-$probe.txt"
+            if grep -Eqi 'RTNETLINK answers:|Cannot open netlink socket|Operation not supported' "iproute2-$probe.strace"; then
+              echo "FAIL: $probe hit a Netlink compatibility error"
+              exit 1
+            fi
+          done
+          echo 'PASS: nexthop object and bucket dumps are empty'
 
           grep -Eq '^0:[[:space:]]+from all lookup local([[:space:]]|$)' iproute2-rule-v4.txt
           grep -Eq '^32766:[[:space:]]+from all lookup main([[:space:]]|$)' iproute2-rule-v4.txt
@@ -526,6 +538,9 @@ jobs:
           check_unsupported_mutation addr-del addr del 198.51.100.1/32 dev lo
           check_unsupported_mutation rule-add rule add pref 1000 table main
           check_unsupported_mutation rule-del rule del pref 1000 table main
+          check_unsupported_mutation nexthop-add nexthop add id 123 blackhole
+          check_unsupported_mutation nexthop-del nexthop del id 123
+          check_unsupported_mutation nexthop-get nexthop get id 123
 
           echo 'PASS: full iproute2 NETLINK_ROUTE compatibility checks passed'
 
