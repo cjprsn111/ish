@@ -1040,6 +1040,14 @@ static int netlink_handle_request(struct fd *fd, const void *data, size_t len) {
                 err = netlink_add_done(&b, request->seq);
             break;
         }
+        case RTM_GETNETCONF_:
+            // There is no guest Linux per-interface netconf state. Do not
+            // claim host forwarding, proxy ARP, or rp_filter settings.
+            if ((request->flags & NLM_F_DUMP_) != 0)
+                err = netlink_add_done(&b, request->seq);
+            else
+                err = _EOPNOTSUPP;
+            break;
         case RTM_GETNEXTHOP_:
         case RTM_GETNEXTHOPBUCKET_:
             // No Linux nexthop objects or resilient group buckets exist in
