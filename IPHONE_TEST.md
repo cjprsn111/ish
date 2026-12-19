@@ -9,6 +9,7 @@ The GitHub Actions artifact must contain:
 - `CJ-Netlink-iSH-unsigned.ipa`
 - `CJ-Netlink-iSH-unsigned.ipa.sha256`
 - `CJ-Netlink-build-info.txt`
+- `IPHONE_TEST.md`
 - `CJ_KALI_SETUP.sh`
 - `CJ_KALI_STATUS.sh`
 - `CJ_NMAP_WRAPPER.sh`
@@ -80,7 +81,7 @@ Expected behavior:
 - `ip addr` and `ip link` complete without Netlink or ioctl compatibility errors.
 - IPv4 and IPv6 route dumps do not mix address families.
 - Route lookups return the queried destination plus a usable `dev` and `src` where a route exists.
-- Loopback lookups resolve through `lo`; loopback local routes belong to the local table, not the main table.
+- Loopback lookups resolve through the host loopback interface (typically `lo0` on Darwin/iOS or `lo` on Linux); loopback local routes belong to the local table, not the main table.
 - Policy-rule dumps show the baseline local/main rules (and IPv4 default rule). Neighbor dumps may be empty because iOS does not expose a Linux neighbor table.
 - Repeat the same commands on Wi-Fi and cellular; record failures separately rather than assuming both transports behave identically. Redact public IP addresses and other identifying network details before sharing logs.
 
@@ -111,6 +112,46 @@ Validated on a non-jailbroken iPhone over cellular/5G:
 The next candidate also removes the noisy `NETLINK_SOCK_DIAG` open warning, reports TCP listeners as `LISTEN`, and installs the CJ Nmap wrapper so commands that would otherwise silently choose root-mode SYN scanning default to `-sT` on stock iOS.
 
 ## Real-device observations to capture
+
+The earlier cellular checkpoint above does not validate a newly built IPA. For each new candidate, record its commit, iOS version, iPhone model, transport (Wi-Fi or cellular), VPN state, and whether the device has working IPv4/IPv6 connectivity. Test without changing system network settings other than selecting the transport. When possible, use the same candidate for both tests.
+
+Capture a separate read-only transcript for each transport after toolkit setup. Set `label=wifi` or `label=cellular` as appropriate:
+
+```sh
+label=wifi
+report="cj-netlink-$label.txt"
+(
+  run() {
+    printf '\n$ %s\n' "$*"
+    "$@"
+    rc=$?
+    printf 'exit=%s\n' "$rc"
+  }
+  date -u
+  run ip -V
+  run ip addr
+  run ip link
+  run ip -4 route show table main
+  run ip -4 route show table local
+  run ip -6 route show table main
+  run ip -6 route show table local
+  run ip -4 rule
+  run ip -6 rule
+  run ip neigh
+  run ip -4 netconf show
+  run ip -6 netconf show
+  run ip nexthop list
+  run ip route get 1.1.1.1
+  run ip -6 route get 2606:4700:4700::1111
+  run ip route get 127.0.0.1
+  run ip -6 route get ::1
+  run nmap --iflist
+  run nmap -sT -Pn -n -p 22,80,443 127.0.0.1
+) > "$report" 2>&1
+printf 'Saved %s\n' "$report"
+```
+
+The route lookups select a source/interface without sending a scan to the public destination. An IPv6 public lookup can legitimately fail on an IPv4-only connection; note the error rather than treating it as a universal regression. The Nmap scan targets only loopback. Review the transcript locally and redact addresses, MAC addresses, hostnames, and other identifying information before sharing. Keep the original build-info and checksum with the private results.
 
 Record:
 
