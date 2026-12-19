@@ -578,6 +578,12 @@ jobs:
           reject_route_query tos route get 127.0.0.1 tos 0x10
           reject_route_query fibmatch route get fibmatch 127.0.0.1
           echo 'PASS: unsupported route policy and FIB selectors are not silently ignored'
+          reject_route_query uid route get 127.0.0.1 uid 12345
+          reject_route_query ipproto route get 127.0.0.1 ipproto tcp
+          reject_route_query sport route get 127.0.0.1 sport 12345
+          reject_route_query dport route get 127.0.0.1 dport 443
+          reject_route_query flow-v6 -6 route get ::1 ipproto tcp dport 443
+          echo 'PASS: guest credential and flow selectors are not silently ignored'
 
           if grep -Eq '(^|[[:space:]])[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' iproute2-route-v6.txt; then
             echo 'FAIL: iproute2 -6 route includes IPv4 routes'
