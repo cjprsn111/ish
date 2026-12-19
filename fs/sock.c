@@ -519,23 +519,40 @@ static int netlink_probe_route(uint8_t fake_family, const void *dst,
     }
     close(fd);
 
+    if (local.ss_family != family || local_len < (family == AF_INET ?
+                sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6)))
+        return _EINVAL;
     size_t addr_len = family == AF_INET ? 4 : 16;
     const void *local_addr = family == AF_INET
         ? (const void *) &((struct sockaddr_in *) &local)->sin_addr
         : (const void *) &((struct sockaddr_in6 *) &local)->sin6_addr;
+    const uint8_t zero[16] = {};
+    if (memcmp(local_addr, zero, addr_len) == 0)
+        return _ENODEV;
     memcpy(src, local_addr, addr_len);
 
     *ifindex = 0;
     struct ifaddrs *ifap;
     if (getifaddrs(&ifap) == 0) {
         for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
-            if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != family)
+            if (ifa->ifa_name == NULL || ifa->ifa_addr == NULL ||
+                    ifa->ifa_addr->sa_family != family)
                 continue;
             const void *candidate = family == AF_INET
                 ? (const void *) &((struct sockaddr_in *) ifa->ifa_addr)->sin_addr
                 : (const void *) &((struct sockaddr_in6 *) ifa->ifa_addr)->sin6_addr;
             if (memcmp(candidate, local_addr, addr_len) == 0) {
-                *ifindex = if_nametoindex(ifa->ifa_name);
+                unsigned candidate_index = if_nametoindex(ifa->ifa_name);
+                if (candidate_index == 0)
+                    continue;
+                // A scoped IPv6 source must match the selected interface,
+                // not another interface carrying the same link-local address.
+                if (family == AF_INET6) {
+                    uint32_t scope = ((struct sockaddr_in6 *) &local)->sin6_scope_id;
+                    if (scope != 0 && scope != candidate_index)
+                        continue;
+                }
+                *ifindex = candidate_index;
                 break;
             }
         }
@@ -636,7 +653,8 @@ static int netlink_host_default_gateway(uint8_t fake_family, unsigned ifindex,
                 !darwin_route_has_address(addrs[DARWIN_RTAX_GATEWAY], family, offset, addr_len))
             continue;
         const uint8_t zero[16] = {};
-        if (memcmp(addrs[DARWIN_RTAX_DST] + offset, zero, addr_len) == 0) {
+        if (memcmp(addrs[DARWIN_RTAX_DST] + offset, zero, addr_len) == 0 &&
+                memcmp(addrs[DARWIN_RTAX_GATEWAY] + offset, zero, addr_len) != 0) {
             memcpy(gateway, addrs[DARWIN_RTAX_GATEWAY] + offset, addr_len);
             result = 0;
             break;
@@ -655,6 +673,8 @@ static int netlink_host_default_gateway(uint8_t fake_family, unsigned ifindex,
     return _EOPNOTSUPP;
 }
 #endif
+
+static bool netlink_route_is_loopback(unsigned ifindex);
 
 static int netlink_add_default_route(struct netlink_builder *b, uint32_t seq,
         uint8_t family) {
@@ -675,7 +695,8 @@ static int netlink_add_default_route(struct netlink_builder *b, uint32_t seq,
 
     unsigned index = 0;
     uint8_t src[16] = {};
-    if (netlink_probe_route(family, probe_dst, &index, src) < 0)
+    if (netlink_probe_route(family, probe_dst, &index, src) < 0 ||
+            netlink_route_is_loopback(index))
         return 0;
 
     size_t start = netlink_start_msg(b, RTM_NEWROUTE_, NLM_F_MULTI_, seq,
