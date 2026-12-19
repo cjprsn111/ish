@@ -597,6 +597,61 @@ static void test_pending_socket_error(int native_linux) {
     close(fd);
 }
 
+// Route point queries cannot describe arbitrary prefixes or a requested
+// table/protocol/scope/type. Test the raw guest ABI without depending on
+// iproute2's own command-line validation or host network availability.
+static void test_route_get_headers(void) {
+    int fd = nl_socket();
+    char buf[256];
+    unsigned seq = 6000;
+    for (int family = AF_INET; family <= AF_INET6; family += AF_INET6 - AF_INET) {
+        unsigned addr_len = family == AF_INET ? 4 : 16;
+        struct {
+            struct nlmsghdr h;
+            struct rtmsg r;
+            struct rtattr a;
+            unsigned char dst[16];
+        } req;
+        memset(&req, 0, sizeof(req));
+        req.h.nlmsg_len = NLMSG_LENGTH(sizeof(req.r)) + RTA_LENGTH(addr_len);
+        req.h.nlmsg_type = RTM_GETROUTE;
+        req.h.nlmsg_flags = NLM_F_REQUEST;
+        req.r.rtm_family = family;
+        req.a.rta_type = RTA_DST;
+        req.a.rta_len = RTA_LENGTH(addr_len);
+        if (family == AF_INET) {
+            req.dst[0] = 127;
+            req.dst[3] = 1;
+        } else {
+            req.dst[15] = 1;
+        }
+        for (int scenario = 0; scenario < 6; scenario++) {
+            req.h.nlmsg_seq = ++seq;
+            req.r.rtm_dst_len = addr_len * 8;
+            req.r.rtm_table = 0;
+            req.r.rtm_protocol = 0;
+            req.r.rtm_scope = 0;
+            req.r.rtm_type = 0;
+            switch (scenario) {
+            case 0: req.r.rtm_dst_len = addr_len * 8 - 8; break;
+            case 1: req.r.rtm_dst_len = 0; break;
+            case 2: req.r.rtm_table = RT_TABLE_MAIN; break;
+            case 3: req.r.rtm_protocol = RTPROT_STATIC; break;
+            case 4: req.r.rtm_scope = RT_SCOPE_LINK; break;
+            case 5: req.r.rtm_type = RTN_UNICAST; break;
+            }
+            ssize_t sent = send(fd, &req, req.h.nlmsg_len, 0);
+            ssize_t n = recv_dgram(fd, buf, sizeof(buf));
+            CHECK(sent == (ssize_t) req.h.nlmsg_len &&
+                    is_error_dgram(buf, n, seq, -EINVAL),
+                    "route get family %d invalid header %d returns EINVAL", family, scenario);
+        }
+    }
+    CHECK(recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN,
+            "invalid route headers leave no extra replies");
+    close(fd);
+}
+
 int main(int argc, char **argv) {
     int expect_blocking = 1;
     if (argc == 2 && strcmp(argv[1], "--ish-nonblocking") == 0)
@@ -614,6 +669,8 @@ int main(int argc, char **argv) {
     test_dumps();
     test_overrun(expect_blocking);
     test_pending_socket_error(expect_blocking);
+    if (!expect_blocking)
+        test_route_get_headers();
     if (failures != 0) {
         printf("FAIL: %d netlink transport check(s) failed\n", failures);
         return 1;
