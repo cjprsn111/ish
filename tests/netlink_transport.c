@@ -527,9 +527,26 @@ static void test_dumps(void) {
     close(fd);
 }
 
-static void test_overrun(void) {
+// Native Linux receive capacity varies with rmem_default and skb accounting.
+// Use a known small native receive budget, while testing the guest's own
+// fixed default budget without changing its socket options.
+static int configure_overrun_socket(int fd, int native_linux) {
+    if (!native_linux)
+        return 1;
+    int budget = 32768;
+    int rc = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &budget, sizeof(budget));
+    CHECK(rc == 0, "native receive budget configured (rc=%d)", rc);
+    return rc == 0;
+}
+
+static void test_overrun(int native_linux) {
     char buf[256];
     int fd = nl_socket();
+
+    if (!configure_overrun_socket(fd, native_linux)) {
+        close(fd);
+        return;
+    }
 
     // Unread replies beyond the receive budget are dropped and the overrun is
     // reported once, as ENOBUFS, before the queued replies.
@@ -538,23 +555,26 @@ static void test_overrun(void) {
     ssize_t n = recv_dgram(fd, buf, sizeof(buf));
     CHECK(n == -ENOBUFS, "first receive after an overrun reports ENOBUFS (n=%zd)", n);
     int got = 0;
-    unsigned last = 0;
     int ordered = 1;
     while ((n = recv_dgram(fd, buf, sizeof(buf))) > 0) {
-        unsigned seq = ((struct nlmsghdr *) buf)->nlmsg_seq;
-        if (got != 0 && seq != last + 1)
+        if (!is_error_dgram(buf, n, 800u + (unsigned) got, 0))
             ordered = 0;
-        last = seq;
         got++;
     }
-    CHECK(got >= 128 && got <= 512 && ordered && n == -EAGAIN,
+    int capacity_ok = native_linux ? (got > 0 && got < 2000)
+                                   : (got >= 128 && got <= 512);
+    CHECK(capacity_ok && ordered && n == -EAGAIN,
             "the oldest replies are kept in order and the rest dropped (kept %d)", got);
     close(fd);
 }
 
-static void test_pending_socket_error(void) {
+static void test_pending_socket_error(int native_linux) {
     int fd = nl_socket();
     char buf[256];
+    if (!configure_overrun_socket(fd, native_linux)) {
+        close(fd);
+        return;
+    }
     for (unsigned i = 0; i < 2000; i++)
         send_noop(fd, 3000 + i);
     struct pollfd p = {.fd = fd, .events = POLLIN};
@@ -592,8 +612,8 @@ int main(int argc, char **argv) {
     test_control_and_errors();
     test_blocking_and_port_id(expect_blocking);
     test_dumps();
-    test_overrun();
-    test_pending_socket_error();
+    test_overrun(expect_blocking);
+    test_pending_socket_error(expect_blocking);
     if (failures != 0) {
         printf("FAIL: %d netlink transport check(s) failed\n", failures);
         return 1;
