@@ -27,6 +27,7 @@
 
 #define SOCKET_TYPE_MASK 0xf
 #define SO_BINDTODEVICE_ 25
+#define UIO_MAXIOV_ 1024
 
 const struct fd_ops socket_fdops;
 
@@ -111,11 +112,59 @@ static int netlink_add_attr(struct netlink_builder *b, size_t start,
     return 0;
 }
 
+// The pending reply lives in struct fd, so it is shared by every descriptor
+// that refers to the socket (dup, fork, and threads sharing a file table).
+// All access to netlink_response/_len/_pending goes through fd->lock. Guest
+// memory is never touched while the lock is held: readers take a private
+// snapshot first and copy it out afterwards.
 static void netlink_clear_response(struct fd *fd) {
-    free(fd->socket.netlink_response);
+    lock(&fd->lock);
+    void *old = fd->socket.netlink_response;
     fd->socket.netlink_response = NULL;
     fd->socket.netlink_response_len = 0;
     fd->socket.netlink_pending = 0;
+    unlock(&fd->lock);
+    free(old);
+}
+
+static bool netlink_has_response(struct fd *fd) {
+    lock(&fd->lock);
+    bool pending = fd->socket.netlink_pending &&
+        fd->socket.netlink_response != NULL;
+    unlock(&fd->lock);
+    return pending;
+}
+
+// Returns the full length of the pending datagram and stores a buffer owned by
+// the caller in *out. Without peek the datagram is detached from the socket,
+// as Linux consumes a datagram even when copying it out fails. With peek only
+// the first `want` bytes are copied and the datagram stays queued.
+static ssize_t netlink_snapshot_response(struct fd *fd, size_t want, bool peek,
+        void **out) {
+    lock(&fd->lock);
+    if (!fd->socket.netlink_pending || fd->socket.netlink_response == NULL) {
+        unlock(&fd->lock);
+        return _EAGAIN;
+    }
+    size_t len = fd->socket.netlink_response_len;
+    void *data;
+    if (peek) {
+        size_t copy_len = want < len ? want : len;
+        data = malloc(copy_len != 0 ? copy_len : 1);
+        if (data == NULL) {
+            unlock(&fd->lock);
+            return _ENOMEM;
+        }
+        memcpy(data, fd->socket.netlink_response, copy_len);
+    } else {
+        data = fd->socket.netlink_response;
+        fd->socket.netlink_response = NULL;
+        fd->socket.netlink_response_len = 0;
+        fd->socket.netlink_pending = 0;
+    }
+    unlock(&fd->lock);
+    *out = data;
+    return (ssize_t) len;
 }
 
 static int netlink_commit_response(struct fd *fd, struct netlink_builder *b) {
@@ -132,10 +181,13 @@ static int netlink_commit_response(struct fd *fd, struct netlink_builder *b) {
         off += NL_ALIGN(hdr->len);
     }
 
-    netlink_clear_response(fd);
+    lock(&fd->lock);
+    void *old = fd->socket.netlink_response;
     fd->socket.netlink_response = b->data;
     fd->socket.netlink_response_len = b->len;
     fd->socket.netlink_pending = b->len != 0;
+    unlock(&fd->lock);
+    free(old);
     b->data = NULL;
     b->len = b->cap = 0;
     return 0;
@@ -1201,12 +1253,13 @@ static int netlink_handle_request(struct fd *fd, const void *data, size_t len) {
 }
 
 static ssize_t netlink_take_response(struct fd *fd, void *buf, size_t size) {
-    if (!fd->socket.netlink_pending || fd->socket.netlink_response == NULL)
-        return _EAGAIN;
-    size_t copy_len = size < fd->socket.netlink_response_len
-        ? size : fd->socket.netlink_response_len;
-    memcpy(buf, fd->socket.netlink_response, copy_len);
-    netlink_clear_response(fd);
+    void *response;
+    ssize_t response_len = netlink_snapshot_response(fd, size, false, &response);
+    if (response_len < 0)
+        return response_len;
+    size_t copy_len = size < (size_t) response_len ? size : (size_t) response_len;
+    memcpy(buf, response, copy_len);
+    free(response);
     return copy_len;
 }
 
@@ -1897,11 +1950,16 @@ int_t sys_recvfrom(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags,
         return _EBADF;
 
     if (is_virtual_netlink(sock)) {
-        if (!sock->socket.netlink_pending || sock->socket.netlink_response == NULL)
-            return _EAGAIN;
-        size_t response_len = sock->socket.netlink_response_len;
+        void *response;
+        ssize_t snapshot = netlink_snapshot_response(sock, len,
+                (flags & MSG_PEEK_) != 0, &response);
+        if (snapshot < 0)
+            return snapshot;
+        size_t response_len = snapshot;
         size_t copy_len = len < response_len ? len : response_len;
-        if (user_write(buffer_addr, sock->socket.netlink_response, copy_len))
+        int fault = user_write(buffer_addr, response, copy_len);
+        free(response);
+        if (fault)
             return _EFAULT;
         if (sockaddr_addr != 0 && sockaddr_len_addr != 0) {
             uint_t out_len;
@@ -1915,8 +1973,6 @@ int_t sys_recvfrom(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags,
             if (user_put(sockaddr_len_addr, out_len))
                 return _EFAULT;
         }
-        if (!(flags & MSG_PEEK_))
-            netlink_clear_response(sock);
         return (flags & MSG_TRUNC_) ? response_len : copy_len;
     }
 
@@ -2191,6 +2247,10 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     struct msghdr_ msg_fake;
     if (user_get(msghdr_addr, msg_fake))
         return _EFAULT;
+    // Linux rejects more than UIO_MAXIOV iovecs with EMSGSIZE. Check before
+    // the iovec arrays below are sized from this guest-supplied count.
+    if (msg_fake.msg_iovlen > UIO_MAXIOV_)
+        return _EMSGSIZE;
 
     if (is_virtual_netlink(sock)) {
         if (msg_fake.msg_iovlen == 0)
@@ -2367,26 +2427,49 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     struct msghdr_ msg_fake;
     if (user_get(msghdr_addr, msg_fake))
         return _EFAULT;
+    // Linux rejects more than UIO_MAXIOV iovecs with EMSGSIZE. Check before
+    // the iovec arrays below are sized from this guest-supplied count.
+    if (msg_fake.msg_iovlen > UIO_MAXIOV_)
+        return _EMSGSIZE;
 
     if (is_virtual_netlink(sock)) {
-        if (!sock->socket.netlink_pending || sock->socket.netlink_response == NULL)
-            return _EAGAIN;
         if (msg_fake.msg_iovlen == 0)
-            return _EINVAL;
+            return netlink_has_response(sock) ? _EINVAL : _EAGAIN;
         struct iovec_ iov[msg_fake.msg_iovlen];
         if (user_get(msg_fake.msg_iov, iov))
             return _EFAULT;
+        size_t want = 0;
+        for (size_t i = 0; i < msg_fake.msg_iovlen; i++) {
+            // The i386 iov_len is a compat_ssize_t to Linux, which rejects
+            // negative lengths with EINVAL. Saturate the sum so it cannot
+            // wrap on any host size_t.
+            if (iov[i].len > INT32_MAX)
+                return _EINVAL;
+            want = iov[i].len > SIZE_MAX - want ? SIZE_MAX : want + iov[i].len;
+        }
 
-        size_t response_len = sock->socket.netlink_response_len;
-        size_t remaining = response_len;
+        void *response;
+        ssize_t snapshot = netlink_snapshot_response(sock, want,
+                (flags & MSG_PEEK_) != 0, &response);
+        if (snapshot < 0)
+            return snapshot;
+        size_t response_len = snapshot;
+        // A peek snapshot holds only the first `want` bytes; never scatter
+        // more than the buffer actually contains.
+        size_t available = (flags & MSG_PEEK_) && want < response_len
+            ? want : response_len;
+        size_t remaining = available;
         size_t off = 0;
         for (size_t i = 0; i < msg_fake.msg_iovlen && remaining != 0; i++) {
             size_t chunk = iov[i].len < remaining ? iov[i].len : remaining;
-            if (user_write(iov[i].base, (uint8_t *) sock->socket.netlink_response + off, chunk))
+            if (user_write(iov[i].base, (uint8_t *) response + off, chunk)) {
+                free(response);
                 return _EFAULT;
+            }
             off += chunk;
             remaining -= chunk;
         }
+        free(response);
 
         if (msg_fake.msg_name != 0 && msg_fake.msg_namelen != 0) {
             struct sockaddr_nl_ nl = {.family = AF_NETLINK_};
@@ -2396,13 +2479,10 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
             msg_fake.msg_namelen = sizeof(nl);
         }
         msg_fake.msg_controllen = 0;
-        msg_fake.msg_flags = remaining != 0 ? MSG_TRUNC_ : 0;
+        msg_fake.msg_flags = off < response_len ? MSG_TRUNC_ : 0;
         if (user_put(msghdr_addr, msg_fake))
             return _EFAULT;
-        size_t result = (flags & MSG_TRUNC_) ? response_len : off;
-        if (!(flags & MSG_PEEK_))
-            netlink_clear_response(sock);
-        return result;
+        return (flags & MSG_TRUNC_) ? response_len : off;
     }
 
     // msg_name
@@ -2583,7 +2663,7 @@ static ssize_t sock_write(struct fd *fd, const void *buf, size_t size) {
 
 static int sock_poll(struct fd *fd) {
     if (is_virtual_netlink(fd))
-        return POLLOUT | (fd->socket.netlink_pending ? POLLIN : 0);
+        return POLLOUT | (netlink_has_response(fd) ? POLLIN : 0);
     return realfs_poll(fd);
 }
 

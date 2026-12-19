@@ -24,7 +24,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld libarchive-dev wget
+          sudo apt-get install -y clang lld libarchive-dev wget gcc-multilib
           pip3 install meson ninja
 
       - name: Verify Darwin routing sockaddr parser
@@ -53,9 +53,18 @@ jobs:
           cid="$(docker create --platform linux/386 alpine:3.19 /bin/sh -c \
             'apk add --no-cache nmap nmap-scripts iproute2')"
           docker start -a "$cid"
+          gcc -m32 -static -std=gnu11 -Wall -Wextra -Werror tests/netlink_transport.c -o /tmp/netlink_transport
+          timeout 30s /tmp/netlink_transport
+          docker cp /tmp/netlink_transport "$cid:/tmp/netlink_transport"
           docker export "$cid" | gzip -1 > alpine.tar.gz
           docker rm "$cid"
           ./build/tools/fakefsify alpine.tar.gz netlink-rootfs
+
+      - name: Verify virtual Netlink transport regression
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          timeout 30s ./build/ish -f netlink-rootfs /tmp/netlink_transport
 
       - name: Exercise Alpine 3.19 built-in network tools
         timeout-minutes: 2
