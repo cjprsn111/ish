@@ -9,6 +9,8 @@
 #include "fs/proc.h"
 #include "fs/sockrestart.h"
 
+struct netlink_dgram;
+
 // FIXME almost everything that uses the structs in this file does so without any kind of sane locking
 
 struct fd {
@@ -45,13 +47,15 @@ struct fd {
             int protocol;
             int listening;
 
-            // State for virtual Linux Netlink sockets.
-            uint32_t netlink_pid;
+            // State for virtual Linux Netlink sockets, guarded by fd->lock.
+            // See struct netlink_dgram in fs/sock.c.
+            uint32_t netlink_pid; // port ID; 0 until bound
             uint32_t netlink_groups;
-            uint32_t netlink_seq;
-            int netlink_pending;
-            void *netlink_response;
-            size_t netlink_response_len;
+            int netlink_error; // pending socket error, reported once
+            struct netlink_dgram *netlink_queue; // receive queue
+            struct netlink_dgram *netlink_queue_tail;
+            size_t netlink_queue_cost;
+            struct netlink_dgram *netlink_dump_backlog; // rest of running dump
 
             // These are only used as strong references, to keep the inode
             // alive while there is a listener.
