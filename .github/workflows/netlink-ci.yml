@@ -370,6 +370,8 @@ jobs:
           run_iproute2 get-public-v4 route get 1.1.1.1
           run_iproute2 get-v4 route get 127.0.0.1
           run_iproute2 get-v6 -6 route get ::1
+          run_iproute2 get-oif-v4 route get 127.0.0.1 oif lo
+          run_iproute2 get-oif-v6 -6 route get ::1 oif lo
 
           grep -Eq '(^|[[:space:]])lo:' iproute2-addr.txt
           grep -Fq '127.0.0.1/8' iproute2-addr.txt
@@ -541,6 +543,17 @@ jobs:
           fi
           grep -Eq '^local[[:space:]]' iproute2-get-v6.txt
           echo 'PASS: route lookups omit unverified gateways and classify IPv6 loopback as local'
+          grep -Eq '^local .* dev lo([[:space:]]|$)' iproute2-get-oif-v4.txt
+          grep -Eq '^local .* dev lo([[:space:]]|$)' iproute2-get-oif-v6.txt
+          set +e
+          timeout 20s ./build/ish -f netlink-rootfs /sbin/ip route get 1.1.1.1 oif lo \
+            >iproute2-get-oif-mismatch.txt 2>iproute2-get-oif-mismatch.strace
+          oif_rc=$?
+          set -e
+          test "$oif_rc" -ne 0
+          test "$oif_rc" -ne 124
+          grep -Eqi 'operation not supported|not supported' iproute2-get-oif-mismatch.strace
+          echo 'PASS: constrained lookups do not silently select another interface'
 
           if grep -Eq '(^|[[:space:]])[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' iproute2-route-v6.txt; then
             echo 'FAIL: iproute2 -6 route includes IPv4 routes'

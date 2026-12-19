@@ -772,6 +772,7 @@ static int netlink_build_route_query(struct netlink_builder *b,
     uint8_t dst[16] = {};
     size_t off = sizeof(*request) + sizeof(*req);
     bool have_dst = false;
+    uint32_t requested_oif = 0;
     while (off < request->len) {
         size_t remaining = request->len - off;
         if (remaining < sizeof(struct rtattr_))
@@ -784,6 +785,10 @@ static int netlink_build_route_query(struct netlink_builder *b,
                 return _EINVAL;
             memcpy(dst, attr + 1, addr_len);
             have_dst = true;
+        } else if (attr->type == RTA_OIF_) {
+            if (attr->len != sizeof(*attr) + sizeof(requested_oif))
+                return _EINVAL;
+            memcpy(&requested_oif, attr + 1, sizeof(requested_oif));
         }
         // A final attribute may omit its trailing alignment padding.
         off += NL_ALIGN(attr->len);
@@ -796,6 +801,11 @@ static int netlink_build_route_query(struct netlink_builder *b,
     int probe = netlink_probe_route(req->family, dst, &index, src);
     if (probe < 0)
         return probe;
+    // The host probe is unconstrained. It can answer a requested output
+    // interface only if its actual selection agrees; never report a route
+    // through a different interface as if the constraint had been honored.
+    if (requested_oif != 0 && requested_oif != index)
+        return _EOPNOTSUPP;
 
     size_t start = netlink_start_msg(b, RTM_NEWROUTE_, 0, request->seq,
             sizeof(struct rtmsg_));
