@@ -427,6 +427,8 @@ jobs:
           check_tc_dump qdisc qdisc
           check_tc_dump class class
           check_tc_dump filter filter
+          check_tc_dump chain chain
+          test ! -s tc-chain.txt
           timeout 20s ./build/ish -f netlink-rootfs /sbin/tc actions list action gact \
             >tc-action.txt 2>tc-action.strace
           cat tc-action.txt || true
@@ -461,6 +463,16 @@ jobs:
             fi
           done
           echo 'PASS: assigned IPv4 addresses have exact local host routes'
+
+          # IPv6 local routes must include each exact assigned host address.
+          awk '$1 == "inet6" {split($2, a, "/"); print a[1]}' iproute2-addr-v6.txt |
+          while IFS= read -r addr; do
+            if ! awk -v addr="$addr" '$1 == "local" && ($2 == addr || $2 == addr "/128") {found=1} END {exit !found}' iproute2-route-local-v6.txt; then
+              echo "FAIL: missing IPv6 local host route for $addr"
+              exit 1
+            fi
+          done
+          echo 'PASS: assigned IPv6 addresses have exact local host routes'
 
           # Exact-address lookups must also be classified as local, not
           # merely the routes for those addresses in the dump.

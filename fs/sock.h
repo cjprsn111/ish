@@ -88,6 +88,7 @@ struct nlmsghdr_ {
 #define RTM_NEWPREFIX_ 52
 #define RTM_GETMULTICAST_ 58
 #define RTM_GETANYCAST_ 62
+#define RTM_GETCHAIN_ 102
 #define RTM_GETNEXTHOP_ 106
 #define RTM_GETNEXTHOPBUCKET_ 118
 
