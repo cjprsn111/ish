@@ -215,6 +215,15 @@ static int netlink_poll_events(struct fd *fd) {
     return events;
 }
 
+// Linux autobinds an unbound netlink socket on its first send, to the
+// sender's thread group ID. getsockname() reports 0 until then.
+static void netlink_autobind(struct fd *fd) {
+    lock(&fd->lock);
+    if (fd->socket.netlink_pid == 0)
+        fd->socket.netlink_pid = current->tgid;
+    unlock(&fd->lock);
+}
+
 // Takes the next datagram for a receive call, honouring MSG_PEEK and
 // MSG_DONTWAIT/O_NONBLOCK, and blocking (interruptibly) otherwise. Returns the
 // datagram's full length and stores in *out a datagram owned by the caller:
@@ -279,8 +288,7 @@ static ssize_t netlink_receive(struct fd *fd, int flags, size_t want,
 static int netlink_split_reply(struct fd *fd, struct netlink_builder *b,
         struct netlink_dgram **list) {
     lock(&fd->lock);
-    uint32_t pid = fd->socket.netlink_pid != 0
-        ? fd->socket.netlink_pid : (uint32_t) current->pid;
+    uint32_t pid = fd->socket.netlink_pid;
     unlock(&fd->lock);
 
     struct netlink_dgram *head = NULL, **tail = &head;
@@ -1449,6 +1457,7 @@ static int netlink_handle_message(struct fd *fd,
 // message longer than what remains, ends processing silently. Only allocation
 // failure is reported to the sender.
 static int netlink_handle_request(struct fd *fd, const void *data, size_t len) {
+    netlink_autobind(fd);
     if (len == 0)
         return _ENODATA;
     size_t off = 0;
@@ -1816,8 +1825,9 @@ int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
             return _EFAULT;
         if (nl.family != AF_NETLINK_)
             return _EINVAL;
+        // Binding port ID 0 autobinds to the thread group ID, as on Linux.
         lock(&sock->lock);
-        sock->socket.netlink_pid = nl.pid != 0 ? nl.pid : (uint32_t) current->pid;
+        sock->socket.netlink_pid = nl.pid != 0 ? nl.pid : (uint32_t) current->tgid;
         sock->socket.netlink_groups = nl.groups;
         unlock(&sock->lock);
         return 0;
@@ -1991,10 +2001,11 @@ int_t sys_getsockname(fd_t sock_fd, addr_t sockaddr_addr, addr_t sockaddr_len_ad
         return _EFAULT;
 
     if (is_virtual_netlink(sock)) {
+        // An unbound socket reports port ID 0 until it is bound or autobound
+        // by its first send, as on Linux.
         struct sockaddr_nl_ nl = {.family = AF_NETLINK_};
         lock(&sock->lock);
-        nl.pid = sock->socket.netlink_pid != 0
-            ? sock->socket.netlink_pid : (uint32_t) current->pid;
+        nl.pid = sock->socket.netlink_pid;
         nl.groups = sock->socket.netlink_groups;
         unlock(&sock->lock);
         dword_t copy_len = sockaddr_len < sizeof(nl) ? sockaddr_len : sizeof(nl);

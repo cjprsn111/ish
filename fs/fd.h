@@ -49,7 +49,7 @@ struct fd {
 
             // State for virtual Linux Netlink sockets, guarded by fd->lock.
             // See struct netlink_dgram in fs/sock.c.
-            uint32_t netlink_pid; // port ID; 0 until bound
+            uint32_t netlink_pid; // port ID; 0 until bound or autobound
             uint32_t netlink_groups;
             int netlink_error; // pending socket error, reported once
             struct netlink_dgram *netlink_queue; // receive queue
