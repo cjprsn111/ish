@@ -829,7 +829,7 @@ static int netlink_build_route_dump(struct netlink_builder *b, uint32_t seq,
     int err = 0;
 
     for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
-        if (ifa->ifa_addr == NULL || ifa->ifa_netmask == NULL || ifa->ifa_name == NULL)
+        if (ifa->ifa_addr == NULL || ifa->ifa_name == NULL)
             continue;
         int family = ifa->ifa_addr->sa_family;
         uint8_t fake_family = family == AF_INET ? AF_INET_ :
@@ -843,17 +843,30 @@ static int netlink_build_route_dump(struct netlink_builder *b, uint32_t seq,
         size_t addr_len = family == AF_INET ? 4 : 16;
         uint8_t network[16] = {};
         const uint8_t *addr;
-        const uint8_t *mask;
+        const uint8_t *mask = NULL;
         if (family == AF_INET) {
             addr = (const uint8_t *) &((struct sockaddr_in *) ifa->ifa_addr)->sin_addr;
-            mask = (const uint8_t *) &((struct sockaddr_in *) ifa->ifa_netmask)->sin_addr;
+            if (ifa->ifa_netmask != NULL)
+                mask = (const uint8_t *) &((struct sockaddr_in *) ifa->ifa_netmask)->sin_addr;
         } else {
             addr = (const uint8_t *) &((struct sockaddr_in6 *) ifa->ifa_addr)->sin6_addr;
-            mask = (const uint8_t *) &((struct sockaddr_in6 *) ifa->ifa_netmask)->sin6_addr;
+            if (ifa->ifa_netmask != NULL)
+                mask = (const uint8_t *) &((struct sockaddr_in6 *) ifa->ifa_netmask)->sin6_addr;
         }
-        for (size_t i = 0; i < addr_len; i++)
-            network[i] = addr[i] & mask[i];
-        unsigned prefix = netlink_prefix_bits(mask, addr_len);
+        // A missing or non-contiguous mask cannot describe a CIDR route.
+        // Still expose the assigned address itself in the local table.
+        unsigned prefix = 0;
+        if (mask != NULL) {
+            prefix = netlink_prefix_bits(mask, addr_len);
+            for (size_t bit = prefix; bit < addr_len * 8; bit++) {
+                if (mask[bit / 8] & (0x80u >> (bit % 8))) {
+                    prefix = 0;
+                    break;
+                }
+            }
+            for (size_t i = 0; i < addr_len; i++)
+                network[i] = addr[i] & mask[i];
+        }
         bool is_loopback = (ifa->ifa_flags & IFF_LOOPBACK) != 0;
         const uint8_t zero[16] = {};
         if (memcmp(addr, zero, addr_len) == 0)
