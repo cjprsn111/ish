@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <net/if.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -715,6 +716,100 @@ static void test_route_dump_tables(void) {
     close(fd);
 }
 
+// Direct route dump selectors: verify filtering in the kernel-style reply,
+// rather than relying on iproute2 to discard mismatches.
+static void test_route_dump_selectors(void) {
+    static char buf[65536];
+    int fd = nl_socket();
+    unsigned lo = if_nametoindex("lo");
+    if (!lo)
+        lo = if_nametoindex("lo0");
+    CHECK(lo != 0, "resolve loopback interface index");
+    const struct {
+        unsigned table, protocol, type, oif;
+        int expected; // -1: empty or populated, 0: empty, 1: populated, 2: ENODEV
+    } cases[] = {
+        {RT_TABLE_LOCAL, RTPROT_KERNEL, 0, 0, 1},
+        {RT_TABLE_LOCAL, RTPROT_BOOT, 0, 0, 0},
+        {RT_TABLE_LOCAL, 0, RTN_LOCAL, 0, 1},
+        {RT_TABLE_LOCAL, 0, RTN_UNICAST, 0, 0},
+        {RT_TABLE_LOCAL, RTPROT_KERNEL, RTN_LOCAL, lo, 1},
+        {RT_TABLE_MAIN, 0, 0, lo, 0},
+        {RT_TABLE_MAIN, 0, 0, UINT32_MAX, 2},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct {
+            struct nlmsghdr h;
+            struct rtmsg r;
+            struct rtattr a;
+            uint32_t oif;
+        } req = {0};
+        unsigned seq = 6300 + i;
+        req.h.nlmsg_len = NLMSG_LENGTH(sizeof(req.r));
+        req.h.nlmsg_type = RTM_GETROUTE;
+        req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+        req.h.nlmsg_seq = seq;
+        req.r.rtm_family = AF_INET;
+        req.r.rtm_table = cases[i].table;
+        req.r.rtm_protocol = cases[i].protocol;
+        req.r.rtm_type = cases[i].type;
+        if (cases[i].oif) {
+            req.a.rta_type = RTA_OIF;
+            req.a.rta_len = RTA_LENGTH(sizeof(req.oif));
+            req.oif = cases[i].oif;
+            req.h.nlmsg_len += RTA_LENGTH(sizeof(req.oif));
+        }
+        ssize_t sent = send(fd, &req, req.h.nlmsg_len, 0);
+        if (cases[i].expected == 2) {
+            ssize_t n = recv_dgram(fd, buf, sizeof(buf));
+            CHECK(sent == (ssize_t) req.h.nlmsg_len &&
+                    is_error_dgram(buf, n, seq, -ENODEV) &&
+                    recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN,
+                    "invalid route dump interface returns ENODEV");
+            continue;
+        }
+        int done = 0, bad = 0, routes = 0;
+        for (int j = 0; j < 1000 && !done; j++) {
+            ssize_t n = recv_dgram(fd, buf, sizeof(buf));
+            if (n <= 0)
+                break;
+            size_t pos = 0;
+            for (struct nlmsghdr *h; (h = next_msg(buf, n, &pos)) != NULL;) {
+                if (h->nlmsg_seq != seq || !(h->nlmsg_flags & NLM_F_MULTI))
+                    bad++;
+                if (h->nlmsg_type == NLMSG_DONE) {
+                    done++;
+                } else if (h->nlmsg_type == RTM_NEWROUTE &&
+                        h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct rtmsg))) {
+                    struct rtmsg *r = NLMSG_DATA(h);
+                    routes++;
+                    if (r->rtm_family != AF_INET || r->rtm_table != cases[i].table ||
+                            (cases[i].protocol && r->rtm_protocol != cases[i].protocol) ||
+                            (cases[i].type && r->rtm_type != cases[i].type))
+                        bad++;
+                    if (cases[i].oif) {
+                        int rem = RTM_PAYLOAD(h);
+                        uint32_t actual = 0;
+                        for (struct rtattr *a = RTM_RTA(r); RTA_OK(a, rem); a = RTA_NEXT(a, rem)) {
+                            if (a->rta_type == RTA_OIF && RTA_PAYLOAD(a) == sizeof(actual))
+                                memcpy(&actual, RTA_DATA(a), sizeof(actual));
+                        }
+                        if (actual != cases[i].oif)
+                            bad++;
+                    }
+                } else {
+                    bad++;
+                }
+            }
+        }
+        int count_ok = cases[i].expected == 0 ? routes == 0 : routes > 0;
+        CHECK(sent == (ssize_t) req.h.nlmsg_len && done == 1 && !bad &&
+                count_ok && recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN,
+                "route dump selector %u: %d matching routes, clean completion", i, routes);
+    }
+    close(fd);
+}
+
 int main(int argc, char **argv) {
     int expect_blocking = 1;
     if (argc == 2 && strcmp(argv[1], "--ish-nonblocking") == 0)
@@ -735,6 +830,7 @@ int main(int argc, char **argv) {
     if (!expect_blocking) {
         test_route_get_headers();
         test_route_dump_tables();
+        test_route_dump_selectors();
     }
     if (failures != 0) {
         printf("FAIL: %d netlink transport check(s) failed\n", failures);
