@@ -192,8 +192,8 @@ Line numbers refer to `fs/sock.c` after this branch's fixes.
   `sizeof(nlmsghdr) <= nlmsg_len <= len` are checked before dispatch. Family
   bytes are only read when `nlmsg_len` covers them.
 - Gather in `sendmsg`: the total is bounded per iovec without overflow
-  (`iov.len > 1 MiB - total`). Scatter in `recvmsg` never reads beyond the
-  reply or the peek copy.
+  (`iov.len > 1 MiB - total`). For scatter in `recvmsg`, see "Review
+  follow-up" below.
 - Reply framing: `NLMSG_DONE` carries a 4-byte status. `NLMSG_ERROR` carries
   errno + request header. `nlmsg_seq` echoes the request. The `sockaddr_nl`
   source is pid 0. No ACK is added to dump requests (matches Linux).
@@ -240,8 +240,10 @@ Results:
   -Dlog=strace && ninja -C build`), plus GCC and clang ASan+UBSan builds.
 - `meson test -C build float80`: pass.
 - `tests/darwin_route_sockaddr.c` with gcc and clang, ASan+UBSan: pass.
-- New `tests/netlink_transport.c` (gcc and clang, `-m32 -static -Werror`): 20/20
-  on host Linux and on all three iSH builds; the base fails 4.
+- New `tests/netlink_transport.c` (gcc and clang, `-m32 -static -Werror`): 23/23
+  on host Linux and on all three iSH builds. The original base fails the
+  iovec-limit checks, and the first pushed head fails the negative-`iov_len`
+  check. The test also runs clean as a 32-bit ASan+UBSan binary on Linux.
 - `netlink-ci.yml` steps on an Alpine 3.19 x86 rootfs, run locally:
   built-in tools, Nmap wrapper, legacy ioctl, classic diagnostics and the
   20x stress loop all pass. The virtual `NETLINK_ROUTE` step passes with its
@@ -250,14 +252,44 @@ Results:
 - Every `netlink-ci.yml` step was also run unmodified against the full Alpine
   3.19 rootfs (BusyBox, iproute2 6.6.0, Nmap). Release, GCC-ASan and unpatched
   base builds were all tried, with zero ASan reports. Results were identical
-  between patched and base builds: 10 steps pass, including iproute2 dumps,
-  procfs/ss fallback, the Nmap wrapper and the default Nmap scan. The other 4
-  fail for environmental reasons only. Three need IPv6 `::1`, which the audit
-  host kernel lacks (`/proc/net/if_inet6` is absent). The Nmap stress step
-  expects an sshd on local port 22, which GitHub runners have and the audit
-  container does not.
+  between patched and base builds. 8 of the 14 runnable steps pass, including
+  iproute2 dumps, procfs/ss fallback, the Nmap wrapper and the default Nmap
+  scan. The other 6 fail for environmental reasons only. Five need IPv6 `::1`:
+  the BusyBox route step and its stress loop, the iproute2 step and its stress
+  loop, and Nmap `--iflist`. The audit host kernel has no IPv6
+  (`/proc/net/if_inet6` is absent). The Nmap stress step expects an sshd on
+  local port 22, which GitHub runners have and the audit container does not.
+  (The first version of this report said "10 pass, 4 fail", which was a
+  miscount; the raw results were the same.)
 - **Not run:** `tests/e2e` (it downloads its own Alpine 3.11 rootfs and builds
   guest toolchains); macOS/iOS builds; physical iPhone Wi-Fi/cellular.
+
+## Review follow-up (after ChatGPT review)
+
+- **Test robustness.** The scatter check in `tests/netlink_transport.c`
+  computed `n - 12` for the final `memcpy` before validating `n`. A failed
+  (`-1`) or short receive would then have copied out of bounds *in the test*.
+  It now reassembles only when `n == REPLY_LEN` and the reply fits the buffer.
+- **`recvmsg` aggregate length.** `want` summed up to 1024 32-bit guest
+  `iov_len` values into `size_t`. This cannot wrap on the supported 64-bit hosts
+  (the asbestos engine has only x86_64 and aarch64 backends; the maximum sum
+  is about 2^42). On a 32-bit host it could wrap, though. A `MSG_PEEK` snapshot
+  would then be smaller than the bytes scattered from it, an out-of-bounds host
+  read. Repairs:
+  - Reject any `iov_len > INT32_MAX` with `EINVAL`. Linux reads i386 lengths as
+    `compat_ssize_t`, and the Linux reference run confirms the `EINVAL`.
+  - Saturate the sum at `SIZE_MAX`.
+  - Bound the scatter loop by the bytes actually held in the snapshot.
+    `MSG_TRUNC` is still decided against the full datagram length.
+
+  New checks cover the negative length and a peek/receive whose iovec lengths
+  sum past 4 GiB (Linux accepts this).
+- The generic host-socket `sendmsg`/`recvmsg` paths (pre-CJ-Netlink code) do
+  not apply the negative-length check. They pass lengths to the host kernel,
+  so that is left for a separate review.
+- clang UBSan (`-fsanitize=function`) reports every syscall dispatched through
+  the generic six-argument function pointer in `kernel/calls.c`. This predates
+  CJ-Netlink and is not memory corruption.
 
 ## Side observation (outside scope)
 
