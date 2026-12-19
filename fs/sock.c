@@ -759,6 +759,10 @@ static bool netlink_route_is_loopback(unsigned ifindex) {
 
 // Linux UAPI route-query selectors not represented by a host UDP probe.
 #define RTA_MARK_ 16
+#define RTA_UID_ 25
+#define RTA_IP_PROTO_ 27
+#define RTA_SPORT_ 28
+#define RTA_DPORT_ 29
 #define RTM_F_FIB_MATCH_ 0x2000
 
 static int netlink_build_route_query(struct netlink_builder *b,
@@ -782,6 +786,7 @@ static int netlink_build_route_query(struct netlink_builder *b,
     uint32_t requested_oif = 0;
     uint32_t requested_mark = 0;
     bool have_mark = false;
+    bool unsupported_selector = false;
     while (off < request->len) {
         size_t remaining = request->len - off;
         if (remaining < sizeof(struct rtattr_))
@@ -812,6 +817,15 @@ static int netlink_build_route_query(struct netlink_builder *b,
                 return _EINVAL;
             memcpy(&requested_mark, attr + 1, sizeof(requested_mark));
             have_mark = true;
+        } else if (attr->type == RTA_UID_ || attr->type == RTA_IP_PROTO_ ||
+                attr->type == RTA_SPORT_ || attr->type == RTA_DPORT_) {
+            size_t selector_len = attr->type == RTA_UID_ ? sizeof(uint32_t) :
+                attr->type == RTA_IP_PROTO_ ? sizeof(uint8_t) : sizeof(uint16_t);
+            if (attr->len != sizeof(*attr) + selector_len)
+                return _EINVAL;
+            // The host probe uses its own credentials and UDP endpoints.
+            // It cannot establish routing for a different guest flow.
+            unsupported_selector = true;
         }
         // A final attribute may omit its trailing alignment padding.
         off += NL_ALIGN(attr->len);
@@ -826,7 +840,8 @@ static int netlink_build_route_query(struct netlink_builder *b,
     // The default probe cannot evaluate Linux firewall marks, non-default
     // traffic classes, or return the full matched FIB entry. Do not silently
     // report an unconstrained host result for these requests.
-    if (requested_mark != 0 || req->tos != 0 || (req->flags & RTM_F_FIB_MATCH_) != 0)
+    if (unsupported_selector || requested_mark != 0 || req->tos != 0 ||
+            (req->flags & RTM_F_FIB_MATCH_) != 0)
         return _EOPNOTSUPP;
 
     unsigned index = 0;
