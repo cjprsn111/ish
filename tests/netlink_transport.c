@@ -113,6 +113,34 @@ static void test_iov_limit(void) {
     close(fd);
 }
 
+static void test_iov_lengths(void) {
+    // On i386, Linux reads iov_len as a signed 32-bit value: a "negative"
+    // length is EINVAL, but iovecs whose lengths sum past 4 GiB are fine
+    // (nothing is written beyond the datagram).
+    static char buf[4096];
+    int fd = nl_socket();
+    send_noop(fd, 111);
+
+    struct iovec neg[2] = {{buf, 0x80000000u}, {buf, 16}};
+    struct msghdr m = {.msg_iov = neg, .msg_iovlen = 2};
+    errno = 0;
+    ssize_t n = recvmsg(fd, &m, MSG_DONTWAIT | MSG_PEEK);
+    CHECK(n == -1 && errno == EINVAL,
+            "recvmsg with a negative iov_len fails with EINVAL (n=%zd errno=%d)", n, errno);
+
+    struct iovec big[3] = {{buf, 0x7fffffffu}, {buf, 0x7fffffffu}, {buf, 16}};
+    memset(&m, 0, sizeof(m));
+    m.msg_iov = big;
+    m.msg_iovlen = 3;
+    n = recvmsg(fd, &m, MSG_DONTWAIT | MSG_PEEK);
+    CHECK(n == REPLY_LEN && !(m.msg_flags & MSG_TRUNC) && is_reply(buf, n, 111),
+            "MSG_PEEK with iov lengths summing past 4 GiB returns the reply (n=%zd)", n);
+    n = recvmsg(fd, &m, MSG_DONTWAIT);
+    CHECK(n == REPLY_LEN && !(m.msg_flags & MSG_TRUNC) && is_reply(buf, n, 111),
+            "receive with iov lengths summing past 4 GiB returns the reply (n=%zd)", n);
+    close(fd);
+}
+
 static void test_peek_and_truncation(void) {
     char buf[256];
     int fd = nl_socket();
@@ -163,11 +191,17 @@ static void test_peek_and_truncation(void) {
     m.msg_iov = parts;
     m.msg_iovlen = 3;
     n = recvmsg(fd, &m, 0);
-    memcpy(buf, a, sizeof(a));
-    memcpy(buf + sizeof(a), b, sizeof(b));
-    memcpy(buf + sizeof(a) + sizeof(b), c, (size_t) n - sizeof(a) - sizeof(b));
-    CHECK(n == REPLY_LEN && !(m.msg_flags & MSG_TRUNC) && is_reply(buf, n, 203),
-            "reply is scattered across three iovecs intact (n=%zd)", n);
+    // Reassemble only after n is known to be the expected reply length, so a
+    // failed or short receive cannot drive an out-of-bounds copy here.
+    int intact = 0;
+    if (n == REPLY_LEN && n > (ssize_t) (sizeof(a) + sizeof(b)) &&
+            (size_t) n <= sizeof(buf)) {
+        memcpy(buf, a, sizeof(a));
+        memcpy(buf + sizeof(a), b, sizeof(b));
+        memcpy(buf + sizeof(a) + sizeof(b), c, (size_t) n - sizeof(a) - sizeof(b));
+        intact = !(m.msg_flags & MSG_TRUNC) && is_reply(buf, n, 203);
+    }
+    CHECK(intact, "reply is scattered across three iovecs intact (n=%zd)", n);
     close(fd);
 }
 
@@ -194,6 +228,7 @@ static void test_read_write_and_dup(void) {
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_iov_limit();
+    test_iov_lengths();
     test_peek_and_truncation();
     test_read_write_and_dup();
     if (failures != 0) {
