@@ -7,15 +7,16 @@
 //   ./netlink_transport                       # reference: host Linux
 //   ./build/ish -f <rootfs> /path/in/rootfs/netlink_transport
 //
-// Only behavior that iSH and Linux are expected to share is asserted. Reply
-// payloads are not compared: iSH answers NLMSG_NOOP with -EOPNOTSUPP where
-// Linux sends an ACK, but both send one NLMSG_ERROR datagram of the same size,
-// which is all the transport checks below rely on.
+// Only behavior that iSH and Linux are expected to share is asserted:
+// datagram framing, ordering, flags and error codes. The content of dump
+// messages (which interfaces/addresses exist) is not compared.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <poll.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -225,12 +226,334 @@ static void test_read_write_and_dup(void) {
     close(dup_fd);
 }
 
+// Iterates the messages of one received datagram: returns the next complete
+// message at *off and advances it, or NULL.
+static struct nlmsghdr *next_msg(char *buf, ssize_t n, size_t *off) {
+    if (n < 0 || *off + sizeof(struct nlmsghdr) > (size_t) n)
+        return NULL;
+    struct nlmsghdr *h = (void *) (buf + *off);
+    if (h->nlmsg_len < sizeof(*h) || *off + h->nlmsg_len > (size_t) n)
+        return NULL;
+    *off += NLMSG_ALIGN(h->nlmsg_len);
+    return h;
+}
+
+// Receives one datagram without blocking; returns its length or -errno.
+static ssize_t recv_dgram(int fd, char *buf, size_t size) {
+    ssize_t n = recv(fd, buf, size, MSG_DONTWAIT);
+    return n < 0 ? -errno : n;
+}
+
+static const struct nlmsgerr *as_error(const char *buf, ssize_t n) {
+    const struct nlmsghdr *h = (const void *) buf;
+    if (n < (ssize_t) NLMSG_LENGTH(sizeof(struct nlmsgerr)) ||
+            h->nlmsg_type != NLMSG_ERROR)
+        return NULL;
+    return NLMSG_DATA(h);
+}
+
+// A datagram holding exactly one NLMSG_ERROR for `seq` with `error`.
+static int is_error_dgram(const char *buf, ssize_t n, unsigned seq, int error) {
+    const struct nlmsghdr *h = (const void *) buf;
+    const struct nlmsgerr *e = as_error(buf, n);
+    return e != NULL && h->nlmsg_seq == seq && e->error == error &&
+        NLMSG_ALIGN(h->nlmsg_len) >= (size_t) n;
+}
+
+struct dump_req {
+    struct nlmsghdr h;
+    struct rtgenmsg g;
+    char pad[3];
+};
+
+static struct dump_req dump_request(int type, int flags, unsigned seq) {
+    struct dump_req r;
+    memset(&r, 0, sizeof(r));
+    r.h.nlmsg_len = NLMSG_LENGTH(sizeof(r.g));
+    r.h.nlmsg_type = type;
+    r.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP | flags;
+    r.h.nlmsg_seq = seq;
+    r.g.rtgen_family = AF_UNSPEC;
+    return r;
+}
+
+static void test_batching_and_queueing(void) {
+    char buf[8192];
+    int fd = nl_socket();
+
+    // Two messages in one send: each is processed and answered separately.
+    struct nlmsghdr two[2] = {noop_request(401), noop_request(402)};
+    ssize_t n = send(fd, two, sizeof(two), 0);
+    CHECK(n == (ssize_t) sizeof(two), "batched send accepted (n=%zd)", n);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    int first = is_error_dgram(buf, n, 401, 0);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    int second = is_error_dgram(buf, n, 402, 0);
+    CHECK(first && second, "batch yields an ACK datagram for each message in order");
+    CHECK(recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN, "nothing else is queued after the batch");
+
+    // Replies to separate requests queue up instead of replacing each other.
+    send_noop(fd, 403);
+    send_noop(fd, 404);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    first = is_error_dgram(buf, n, 403, 0);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    second = is_error_dgram(buf, n, 404, 0);
+    CHECK(first && second, "replies to two unread requests are both delivered in order");
+
+    // A trailing fragment shorter than a header is ignored; the send succeeds.
+    char frag[sizeof(struct nlmsghdr) + 8];
+    memset(frag, 0, sizeof(frag));
+    struct nlmsghdr h = noop_request(405);
+    memcpy(frag, &h, sizeof(h));
+    n = send(fd, frag, sizeof(frag), 0);
+    CHECK(n == (ssize_t) sizeof(frag), "send with a trailing fragment returns its full length (n=%zd)", n);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(is_error_dgram(buf, n, 405, 0) && recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN,
+            "message before a trailing fragment is answered once");
+
+    // A message claiming more bytes than remain ends processing silently.
+    struct nlmsghdr overlong[2] = {noop_request(406), noop_request(407)};
+    overlong[1].nlmsg_len = 64;
+    n = send(fd, overlong, sizeof(overlong), 0);
+    CHECK(n == (ssize_t) sizeof(overlong), "send with an overlong last message succeeds (n=%zd)", n);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(is_error_dgram(buf, n, 406, 0) && recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN,
+            "only the complete message before the overlong one is answered");
+
+    // An unaligned message length: the next message starts at the aligned offset.
+    char unaligned[40];
+    memset(unaligned, 0, sizeof(unaligned));
+    h = noop_request(408);
+    h.nlmsg_len = sizeof(h) + 1;
+    memcpy(unaligned, &h, sizeof(h));
+    h = noop_request(409);
+    memcpy(unaligned + 20, &h, sizeof(h));
+    send(fd, unaligned, 36, 0);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    first = is_error_dgram(buf, n, 408, 0);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    second = is_error_dgram(buf, n, 409, 0);
+    CHECK(first && second, "messages are walked at NLMSG_ALIGN offsets");
+    close(fd);
+}
+
+static void test_control_and_errors(void) {
+    char buf[8192];
+    int fd = nl_socket();
+    ssize_t n;
+
+    // Control messages and non-requests are only acknowledged.
+    struct nlmsghdr h = noop_request(501);
+    h.nlmsg_flags = NLM_F_REQUEST;
+    send(fd, &h, sizeof(h), 0);
+    CHECK(recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN, "NLMSG_NOOP without NLM_F_ACK gets no reply");
+    send_noop(fd, 502);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(is_error_dgram(buf, n, 502, 0), "NLMSG_NOOP with NLM_F_ACK is acknowledged with error 0");
+    struct dump_req d = dump_request(RTM_GETLINK, NLM_F_ACK, 503);
+    d.h.nlmsg_flags &= ~NLM_F_REQUEST;
+    send(fd, &d, d.h.nlmsg_len, 0);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(is_error_dgram(buf, n, 503, 0) && recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN,
+            "a message without NLM_F_REQUEST is acknowledged, not processed");
+
+    // An error echoes the whole request; an ACK echoes only its header.
+    struct { struct nlmsghdr h; uint32_t payload; } bad;
+    memset(&bad, 0, sizeof(bad));
+    bad.h.nlmsg_len = sizeof(bad);
+    bad.h.nlmsg_type = 0x7f;
+    bad.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    bad.h.nlmsg_seq = 504;
+    bad.payload = 0x5a5a5a5a;
+    send(fd, &bad, sizeof(bad), 0);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    const struct nlmsgerr *e = as_error(buf, n);
+    CHECK(e != NULL && e->error == -EOPNOTSUPP &&
+            n == (ssize_t) NLMSG_LENGTH(sizeof(int) + sizeof(bad)) &&
+            memcmp(&e->msg, &bad, sizeof(bad)) == 0,
+            "unsupported type gets one -EOPNOTSUPP error echoing the full request (n=%zd)", n);
+    CHECK(recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN, "a failed request is not also acknowledged");
+
+    // Zero-length sends fail with ENODATA, as on Linux.
+    errno = 0;
+    n = send(fd, buf, 0, 0);
+    CHECK(n == -1 && errno == ENODATA, "zero-length send fails with ENODATA (errno=%d)", errno);
+    struct msghdr m;
+    memset(&m, 0, sizeof(m));
+    errno = 0;
+    n = sendmsg(fd, &m, 0);
+    CHECK(n == -1 && errno == ENODATA, "sendmsg without iovecs fails with ENODATA (errno=%d)", errno);
+
+    // recvmsg without iovecs consumes the next datagram and reports truncation.
+    send_noop(fd, 505);
+    memset(&m, 0, sizeof(m));
+    n = recvmsg(fd, &m, MSG_DONTWAIT);
+    CHECK(n == 0 && (m.msg_flags & MSG_TRUNC) && !readable(fd),
+            "recvmsg without iovecs returns 0, sets MSG_TRUNC and consumes (n=%zd)", n);
+    close(fd);
+}
+
+static void on_alarm(int sig) {
+    (void) sig;
+}
+
+static void test_blocking_and_port_id(void) {
+    char buf[256];
+    int fd = nl_socket();
+
+    // A blocking receive waits for data; a signal interrupts it.
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_alarm;
+    sigaction(SIGALRM, &sa, NULL);
+    alarm(1);
+    errno = 0;
+    ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    int saved = errno;
+    alarm(0);
+    CHECK(n == -1 && saved == EINTR, "blocking recv on an idle socket waits until interrupted (errno=%d)", saved);
+
+    // An unbound socket reports port ID 0, then autobinds to the process
+    // ID on its first send, and replies are addressed to that port.
+    struct sockaddr_nl a;
+    socklen_t len = sizeof(a);
+    memset(&a, 0, sizeof(a));
+    getsockname(fd, (struct sockaddr *) &a, &len);
+    CHECK(a.nl_pid == 0, "unbound socket reports port ID 0 (got %u)", a.nl_pid);
+    send_noop(fd, 601);
+    len = sizeof(a);
+    getsockname(fd, (struct sockaddr *) &a, &len);
+    CHECK(a.nl_pid == (unsigned) getpid(), "first send autobinds to the process ID (got %u)", a.nl_pid);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(n > 0 && ((struct nlmsghdr *) buf)->nlmsg_pid == a.nl_pid,
+            "reply nlmsg_pid matches the bound port ID");
+    close(fd);
+}
+
+static void test_dumps(void) {
+    static char buf[65536];
+    int fd = nl_socket();
+    ssize_t n;
+
+    // A dump is a series of multipart datagrams ending with a datagram that
+    // holds only NLMSG_DONE.
+    struct dump_req d = dump_request(RTM_GETLINK, 0, 701);
+    send(fd, &d, d.h.nlmsg_len, 0);
+    int dgrams = 0, data = 0, done = 0, bad = 0, done_alone = 0;
+    while (!done && dgrams < 1000) {
+        n = recv_dgram(fd, buf, sizeof(buf));
+        if (n <= 0)
+            break;
+        dgrams++;
+        int msgs = 0;
+        size_t pos = 0;
+        for (struct nlmsghdr *h; (h = next_msg(buf, n, &pos)) != NULL;) {
+            msgs++;
+            if (h->nlmsg_seq != 701)
+                bad++;
+            if (h->nlmsg_type == NLMSG_DONE)
+                done = msgs;
+            else if (h->nlmsg_type == RTM_NEWLINK && (h->nlmsg_flags & NLM_F_MULTI))
+                data++;
+            else
+                bad++;
+        }
+        done_alone = done == 1 && msgs == 1;
+    }
+    CHECK(data > 0 && done && done_alone && !bad,
+            "link dump: %d datagrams, %d NEWLINK, NLMSG_DONE alone in the last datagram", dgrams, data);
+    CHECK(recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN, "nothing follows NLMSG_DONE");
+
+    // A dump flagged NLM_F_ACK is not acknowledged.
+    d = dump_request(RTM_GETADDR, NLM_F_ACK, 702);
+    send(fd, &d, d.h.nlmsg_len, 0);
+    int acks = 0;
+    done = 0;
+    for (int i = 0; i < 100 && (n = recv_dgram(fd, buf, sizeof(buf))) > 0; i++) {
+        size_t pos = 0;
+        for (struct nlmsghdr *h; (h = next_msg(buf, n, &pos)) != NULL;) {
+            if (h->nlmsg_type == NLMSG_ERROR)
+                acks++;
+            if (h->nlmsg_type == NLMSG_DONE)
+                done++;
+        }
+    }
+    CHECK(done == 1 && acks == 0, "dump with NLM_F_ACK ends with NLMSG_DONE and no ACK");
+
+    // Requests sent during a dump are answered before its NLMSG_DONE, and a
+    // second dump started before the first finished fails with -EBUSY.
+    char batch[2 * sizeof(struct dump_req) + sizeof(struct nlmsghdr)];
+    size_t off = 0;
+    d = dump_request(RTM_GETADDR, 0, 703);
+    memcpy(batch + off, &d, NLMSG_ALIGN(d.h.nlmsg_len));
+    off += NLMSG_ALIGN(d.h.nlmsg_len);
+    struct nlmsghdr noop = noop_request(704);
+    memcpy(batch + off, &noop, sizeof(noop));
+    off += sizeof(noop);
+    d = dump_request(RTM_GETADDR, 0, 705);
+    memcpy(batch + off, &d, NLMSG_ALIGN(d.h.nlmsg_len));
+    off += NLMSG_ALIGN(d.h.nlmsg_len);
+    send(fd, batch, off, 0);
+    int order = 0, step = 0, busy = 0;
+    done = 0;
+    for (int i = 0; i < 100 && (n = recv_dgram(fd, buf, sizeof(buf))) > 0; i++) {
+        size_t pos = 0;
+        for (struct nlmsghdr *h; (h = next_msg(buf, n, &pos)) != NULL;) {
+            if (h->nlmsg_type == NLMSG_ERROR && h->nlmsg_seq == 704) {
+                if (step == 0)
+                    step = 1;
+            } else if (h->nlmsg_type == NLMSG_ERROR && h->nlmsg_seq == 705) {
+                busy = ((struct nlmsgerr *) NLMSG_DATA(h))->error == -EBUSY;
+                if (step == 1)
+                    step = 2;
+            } else if (h->nlmsg_type == NLMSG_DONE) {
+                done++;
+                order = step == 2 && h->nlmsg_seq == 703;
+            }
+        }
+    }
+    CHECK(busy && done == 1 && order,
+            "ACK and -EBUSY for requests sent during a dump arrive before its NLMSG_DONE");
+    close(fd);
+}
+
+static void test_overrun(void) {
+    char buf[256];
+    int fd = nl_socket();
+
+    // Unread replies beyond the receive budget are dropped and the overrun is
+    // reported once, as ENOBUFS, before the queued replies.
+    for (unsigned i = 0; i < 2000; i++)
+        send_noop(fd, 800 + i);
+    ssize_t n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(n == -ENOBUFS, "first receive after an overrun reports ENOBUFS (n=%zd)", n);
+    int got = 0;
+    unsigned last = 0;
+    int ordered = 1;
+    while ((n = recv_dgram(fd, buf, sizeof(buf))) > 0) {
+        unsigned seq = ((struct nlmsghdr *) buf)->nlmsg_seq;
+        if (got != 0 && seq != last + 1)
+            ordered = 0;
+        last = seq;
+        got++;
+    }
+    CHECK(got >= 128 && got <= 512 && ordered && n == -EAGAIN,
+            "the oldest replies are kept in order and the rest dropped (kept %d)", got);
+    close(fd);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_iov_limit();
     test_iov_lengths();
     test_peek_and_truncation();
     test_read_write_and_dup();
+    test_batching_and_queueing();
+    test_control_and_errors();
+    test_blocking_and_port_id();
+    test_dumps();
+    test_overrun();
     if (failures != 0) {
         printf("FAIL: %d netlink transport check(s) failed\n", failures);
         return 1;
