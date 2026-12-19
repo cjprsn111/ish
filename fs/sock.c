@@ -707,50 +707,26 @@ static int netlink_add_default_route(struct netlink_builder *b, uint32_t seq,
     return 0;
 }
 
-static int netlink_route_is_onlink(uint8_t fake_family, unsigned ifindex,
-        const uint8_t *src, const uint8_t *dst) {
-    int family = fake_family == AF_INET_ ? AF_INET :
-                 fake_family == AF_INET6_ ? AF_INET6 : -1;
-    if (family < 0)
-        return 0;
-
-    size_t addr_len = family == AF_INET ? 4 : 16;
+// Interface names differ across hosts (Linux lo, Darwin lo0). Use the
+// actual host interface flags instead of assuming the Linux name.
+static bool netlink_route_is_loopback(unsigned ifindex) {
+    if (ifindex == 0)
+        return false;
     struct ifaddrs *ifap;
     if (getifaddrs(&ifap) < 0)
-        return 0;
+        return false;
 
-    int onlink = 0;
+    bool loopback = false;
     for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
-        if (ifa->ifa_addr == NULL || ifa->ifa_netmask == NULL ||
-                ifa->ifa_addr->sa_family != family ||
-                if_nametoindex(ifa->ifa_name) != ifindex)
-            continue;
-
-        const uint8_t *addr;
-        const uint8_t *mask;
-        if (family == AF_INET) {
-            addr = (const uint8_t *) &((struct sockaddr_in *) ifa->ifa_addr)->sin_addr;
-            mask = (const uint8_t *) &((struct sockaddr_in *) ifa->ifa_netmask)->sin_addr;
-        } else {
-            addr = (const uint8_t *) &((struct sockaddr_in6 *) ifa->ifa_addr)->sin6_addr;
-            mask = (const uint8_t *) &((struct sockaddr_in6 *) ifa->ifa_netmask)->sin6_addr;
-        }
-        if (memcmp(addr, src, addr_len) != 0)
-            continue;
-
-        onlink = 1;
-        for (size_t i = 0; i < addr_len; i++) {
-            if ((src[i] & mask[i]) != (dst[i] & mask[i])) {
-                onlink = 0;
-                break;
-            }
-        }
-        if (onlink)
+        if (ifa->ifa_name != NULL &&
+                if_nametoindex(ifa->ifa_name) == ifindex &&
+                (ifa->ifa_flags & IFF_LOOPBACK) != 0) {
+            loopback = true;
             break;
+        }
     }
-
     freeifaddrs(ifap);
-    return onlink;
+    return loopback;
 }
 
 static int netlink_build_route_query(struct netlink_builder *b,
@@ -786,7 +762,7 @@ static int netlink_build_route_query(struct netlink_builder *b,
     struct rtmsg_ *route = netlink_payload(b, start);
     route->family = req->family;
     route->dst_len = req->dst_len;
-    bool is_local = probe >= 0 && index == if_nametoindex("lo");
+    bool is_local = probe >= 0 && netlink_route_is_loopback(index);
     route->table = is_local ? RT_TABLE_LOCAL_ : RT_TABLE_MAIN_;
     route->protocol = is_local ? RTPROT_KERNEL_ : RTPROT_BOOT_;
     route->scope = is_local ? RT_SCOPE_HOST_ : RT_SCOPE_UNIVERSE_;
@@ -801,14 +777,11 @@ static int netlink_build_route_query(struct netlink_builder *b,
         err = netlink_add_attr(b, start, RTA_PREFSRC_, src, addr_len);
         if (err < 0) return err;
 
-        if (!netlink_route_is_onlink(req->family, index, src, dst)) {
-            uint8_t gateway[16] = {};
-            if (netlink_host_default_gateway(req->family, index, gateway) == 0) {
-                err = netlink_add_attr(b, start, RTA_GATEWAY_,
-                        gateway, addr_len);
-                if (err < 0) return err;
-            }
-        }
+        // UDP connect establishes the host-selected source/interface, not
+        // the destination-specific next hop. A default gateway on the same
+        // interface is not proof of that next hop (VPNs and more specific
+        // routes may differ). Omit the unverified gateway from point queries;
+        // default-route dumps still expose the Darwin gateway when available.
     }
     return 0;
 }
