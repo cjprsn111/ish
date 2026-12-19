@@ -652,6 +652,69 @@ static void test_route_get_headers(void) {
     close(fd);
 }
 
+// Exercise the virtual table selection directly, not iproute2's
+// userspace filtering. Unknown virtual tables are deliberately empty.
+static void test_route_dump_tables(void) {
+    static char buf[65536];
+    int fd = nl_socket();
+    const unsigned tables[] = {RT_TABLE_LOCAL, RT_TABLE_MAIN,
+        RT_TABLE_DEFAULT, 1000, RT_TABLE_LOCAL};
+    for (unsigned i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+        struct {
+            struct nlmsghdr h;
+            struct rtmsg r;
+            struct rtattr a;
+            unsigned table;
+        } req;
+        memset(&req, 0, sizeof(req));
+        unsigned seq = 6200 + i;
+        req.h.nlmsg_len = NLMSG_LENGTH(sizeof(req.r));
+        req.h.nlmsg_type = RTM_GETROUTE;
+        req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+        req.h.nlmsg_seq = seq;
+        req.r.rtm_family = AF_INET;
+        if (i == 0) {
+            req.r.rtm_table = RT_TABLE_LOCAL;
+        } else {
+            // Extended table IDs and ordinary iproute2 RTA_TABLE requests.
+            req.a.rta_len = RTA_LENGTH(sizeof(req.table));
+            req.a.rta_type = RTA_TABLE;
+            req.table = tables[i];
+            req.h.nlmsg_len += RTA_LENGTH(sizeof(req.table));
+        }
+        ssize_t sent = send(fd, &req, req.h.nlmsg_len, 0);
+        int done = 0, bad = 0, routes = 0;
+        for (int j = 0; j < 1000 && !done; j++) {
+            ssize_t n = recv_dgram(fd, buf, sizeof(buf));
+            if (n <= 0)
+                break;
+            size_t pos = 0;
+            for (struct nlmsghdr *h; (h = next_msg(buf, n, &pos)) != NULL;) {
+                if (h->nlmsg_seq != seq || !(h->nlmsg_flags & NLM_F_MULTI))
+                    bad++;
+                if (h->nlmsg_type == NLMSG_DONE) {
+                    done++;
+                } else if (h->nlmsg_type == RTM_NEWROUTE &&
+                        h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct rtmsg))) {
+                    struct rtmsg *r = NLMSG_DATA(h);
+                    routes++;
+                    if (r->rtm_family != AF_INET || r->rtm_table != tables[i])
+                        bad++;
+                } else {
+                    bad++;
+                }
+            }
+        }
+        int count_ok = tables[i] == RT_TABLE_LOCAL ? routes > 0 :
+            tables[i] == RT_TABLE_MAIN ? 1 : routes == 0;
+        CHECK(sent == (ssize_t) req.h.nlmsg_len && done == 1 && !bad &&
+                count_ok && recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN,
+                "route dump table %u (%s): %d matching routes, clean completion",
+                tables[i], i == 0 ? "header" : "attribute", routes);
+    }
+    close(fd);
+}
+
 int main(int argc, char **argv) {
     int expect_blocking = 1;
     if (argc == 2 && strcmp(argv[1], "--ish-nonblocking") == 0)
@@ -669,8 +732,10 @@ int main(int argc, char **argv) {
     test_dumps();
     test_overrun(expect_blocking);
     test_pending_socket_error(expect_blocking);
-    if (!expect_blocking)
+    if (!expect_blocking) {
         test_route_get_headers();
+        test_route_dump_tables();
+    }
     if (failures != 0) {
         printf("FAIL: %d netlink transport check(s) failed\n", failures);
         return 1;
