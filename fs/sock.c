@@ -2408,8 +2408,14 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
         if (user_get(msg_fake.msg_iov, iov))
             return _EFAULT;
         size_t want = 0;
-        for (size_t i = 0; i < msg_fake.msg_iovlen; i++)
-            want += iov[i].len;
+        for (size_t i = 0; i < msg_fake.msg_iovlen; i++) {
+            // The i386 iov_len is a compat_ssize_t to Linux, which rejects
+            // negative lengths with EINVAL. Saturate the sum so it cannot
+            // wrap on any host size_t.
+            if (iov[i].len > INT32_MAX)
+                return _EINVAL;
+            want = iov[i].len > SIZE_MAX - want ? SIZE_MAX : want + iov[i].len;
+        }
 
         void *response;
         ssize_t snapshot = netlink_snapshot_response(sock, want,
@@ -2417,7 +2423,11 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
         if (snapshot < 0)
             return snapshot;
         size_t response_len = snapshot;
-        size_t remaining = response_len;
+        // A peek snapshot holds only the first `want` bytes; never scatter
+        // more than the buffer actually contains.
+        size_t available = (flags & MSG_PEEK_) && want < response_len
+            ? want : response_len;
+        size_t remaining = available;
         size_t off = 0;
         for (size_t i = 0; i < msg_fake.msg_iovlen && remaining != 0; i++) {
             size_t chunk = iov[i].len < remaining ? iov[i].len : remaining;
@@ -2438,7 +2448,7 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
             msg_fake.msg_namelen = sizeof(nl);
         }
         msg_fake.msg_controllen = 0;
-        msg_fake.msg_flags = remaining != 0 ? MSG_TRUNC_ : 0;
+        msg_fake.msg_flags = off < response_len ? MSG_TRUNC_ : 0;
         if (user_put(msghdr_addr, msg_fake))
             return _EFAULT;
         return (flags & MSG_TRUNC_) ? response_len : off;
