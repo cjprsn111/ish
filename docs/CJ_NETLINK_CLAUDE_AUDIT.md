@@ -100,7 +100,7 @@ Line numbers refer to `fs/sock.c` after this branch's fixes.
   1024 accepted, rejected `recvmsg` does not consume the reply). Fails 4
   checks on the base and passes on Linux and on the fixed iSH.
 
-### F3 — Medium — Whole multipart dump returned as one unbounded datagram
+### F3 — Medium — Whole multipart dump returned as one unbounded datagram (FIXED, Assignment 2)
 
 - **Where:** `netlink_handle_request` / `netlink_commit_response`.
 - **Problem:** Linux delivers dumps as a series of datagrams. Each is sized
@@ -123,7 +123,7 @@ Line numbers refer to `fs/sock.c` after this branch's fixes.
 - **Coverage needed:** guest test draining a dump with 1 KiB/8 KiB buffers and
   asserting `NLMSG_DONE` is reached with no `MSG_TRUNC`.
 
-### F4 — Medium — Only the first message of a batched request is processed
+### F4 — Medium — Only the first message of a batched request is processed (FIXED, Assignment 2)
 
 - **Where:** `netlink_handle_request` (reads one `nlmsghdr`, ignores the rest).
 - **Reproduction:** one `send` carrying two `NLMSG_NOOP|NLM_F_ACK` (seq 1, 2).
@@ -135,7 +135,7 @@ Line numbers refer to `fs/sock.c` after this branch's fixes.
   message into the same builder. Ignore trailing bytes shorter than a header,
   as `netlink_rcv_skb` does. Requires F5's queue to hold several replies.
 
-### F5 — Medium — A new request silently discards an unread reply
+### F5 — Medium — A new request silently discards an unread reply (FIXED, Assignment 2)
 
 - **Where:** `netlink_commit_response` (replaces `netlink_response`).
 - **Reproduction:** send `NOOP|ACK` seq 11, then seq 12, then read.
@@ -143,7 +143,7 @@ Line numbers refer to `fs/sock.c` after this branch's fixes.
 - **Proposed repair:** append to a bounded per-socket queue (Linux drops with
   `ENOBUFS` when `sk_rcvbuf` overflows) rather than replacing. Pairs with F3/F4.
 
-### F6 — Low — `NLMSG_NOOP` (and other control types) answered with `-EOPNOTSUPP`
+### F6 — Low — `NLMSG_NOOP` (and other control types) answered with `-EOPNOTSUPP` (FIXED, Assignment 2)
 
 - Linux skips message types below `NLMSG_MIN_TYPE` (0x10) and only sends the
   ACK if `NLM_F_ACK` is set. iSH's `default:` case returns `-EOPNOTSUPP`.
@@ -151,7 +151,7 @@ Line numbers refer to `fs/sock.c` after this branch's fixes.
   requested". This sits in the request dispatcher shared with the route-policy
   work, so it is left for coordination.
 
-### F7 — Low — Malformed or short requests fail the send instead of being dropped
+### F7 — Low — Malformed or short requests fail the send instead of being dropped (FIXED, Assignment 2)
 
 - Linux `netlink_rcv_skb` silently ignores a trailing fragment shorter than
   `NLMSG_HDRLEN` or a message whose `nlmsg_len` exceeds the remaining bytes, and
@@ -160,7 +160,7 @@ Line numbers refer to `fs/sock.c` after this branch's fixes.
   validated before use. The 1 MiB send cap is also looser than Linux's
   `sk_sndbuf` (`EMSGSIZE` above about 212 KiB); this is harmless.
 
-### F8 — Low — Blocking receive on an empty socket returns `EAGAIN`
+### F8 — Low — Blocking receive on an empty socket returns `EAGAIN` (FIXED, Assignment 2)
 
 - Linux blocks (interruptible), and only returns `EAGAIN` for `O_NONBLOCK` or
   `MSG_DONTWAIT`. Replies are synchronous here, so this only affects a program
@@ -168,7 +168,7 @@ Line numbers refer to `fs/sock.c` after this branch's fixes.
   sockets with nothing pending, wait on `fd->cond` (signalled on commit) or
   return `EAGAIN` only when non-blocking.
 
-### F9 — Low — Unbound socket port ID is the caller's pid, not a stable autobind ID
+### F9 — Low — Unbound socket port ID is the caller's pid, not a stable autobind ID (FIXED, Assignment 2)
 
 - `getsockname` on an unbound socket returns `current->pid` (Linux: 0 until
   autobind), and replies are stamped with the *sender's* pid. If a forked child
@@ -290,6 +290,107 @@ Results:
 - clang UBSan (`-fsanitize=function`) reports every syscall dispatched through
   the generic six-argument function pointer in `kernel/calls.c`. This predates
   CJ-Netlink and is not memory corruption.
+
+## Assignment 2 — Linux-style datagram transport (status update)
+
+Commits on `CJ-Netlink-claude` after `2cf2d88e`:
+
+| Commit | Change | Findings |
+| --- | --- | --- |
+| `b9e855be` | Receive queue of datagrams, dump backlog, batching, control messages, malformed-input handling, blocking receive, full-request error echo | F3, F4, F5, F6, F7, F8 |
+| `adfd305c` | Port ID autobind on first send; `getsockname` reports 0 until bound | F9 |
+| `20186432` | `tests/netlink_transport.c` extended to 50 checks | coverage |
+
+### Design
+
+- `struct fd` holds a FIFO of `struct netlink_dgram` (head, tail and a
+  byte "cost"), a dump backlog, and a pending socket error, all guarded by
+  `fd->lock`. Guest memory is never touched with the lock held: receivers
+  dequeue (or, for `MSG_PEEK`, copy) a datagram and copy it out afterwards.
+- Each request message is built exactly as before. `netlink_split_reply()`
+  then turns the built reply into datagrams:
+  - non-multipart messages (doit replies, errors, ACKs) each get their own
+    datagram;
+  - `NLM_F_MULTI` messages are packed into datagrams of at most 4096 bytes;
+  - `NLMSG_DONE` gets its own final datagram.
+- For a successful `NLM_F_DUMP` request, the first datagram is queued and the
+  rest go to the backlog. One backlog datagram is released after every
+  successful receive (peek included) while the queue is at most half the
+  budget. This mirrors the `netlink_dump()` call at the end of Linux
+  `netlink_recvmsg()`. As on Linux, it means:
+  - replies to requests sent during a dump arrive before its `NLMSG_DONE`;
+  - a second dump started before the first finished gets
+    `NLMSG_ERROR(-EBUSY)`;
+  - an empty dump (only `NLMSG_DONE`) finishes immediately.
+- Unicast datagrams are dropped once the queue cost exceeds 212992 bytes,
+  the Linux `rmem_default`. Each datagram is charged its length plus 768
+  bytes, approximating skb truesize. An overrun sets a pending `ENOBUFS`,
+  which the next receive reports once, before the queued data.
+- `netlink_handle_request()` walks every message in a send, as
+  `netlink_rcv_skb()` does. Messages without `NLM_F_REQUEST`, and control
+  types below 0x10, are only acknowledged when `NLM_F_ACK` asks. A successful
+  dump is never acknowledged.
+- Zero-length sends return `ENODATA`; sends over the 1 MiB cap return
+  `EMSGSIZE`.
+
+### Linux comparison
+
+The same i386 probes ran against Linux 6.18 and iSH. They covered batching,
+queued replies, the reply to a request without `NLM_F_REQUEST`, control
+types, trailing, overlong and unaligned messages, a dump with ACK, two dumps,
+a dump plus ACK, zero-length sends, `recvmsg` without iovecs, an `ENOBUFS`
+flood, blocking receive and the port ID. The message sequence, datagram
+boundaries, flags and errno values now match. The remaining differences are
+outside the transport:
+
+- Dump *content* differs (iSH reports host interfaces with fewer attributes),
+  so datagram sizes differ.
+- iSH accepts a dump request with no family payload (16-byte header only)
+  and dumps all families; Linux ignores such a request. This leniency
+  predates this work.
+- A non-dump `RTM_GETLINK` returns the full link dump in iSH, where Linux
+  returns a single link. This is link-reply fidelity, predates this work, and
+  is not changed here.
+- Overrun capacity is about 265 small replies in iSH against 256 on Linux
+  (approximate truesize).
+- Linux grows later dump datagrams toward the reader's largest receive buffer
+  (up to 32 KiB). iSH uses a fixed 4 KiB, which fits page-sized buffers.
+- Linux picks a random port ID when the thread group ID is already used by
+  another socket. iSH does not track uniqueness across sockets, so two
+  unbound sockets in one process both autobind to the thread group ID. Their
+  replies never cross, because each socket has its own queue.
+- On Linux the first dump datagram is generated lazily as well. Here the whole
+  dump is built at request time, so host interface state is read once per
+  dump rather than per chunk.
+
+### Coordination note
+
+The control-message (F6) and non-request handling is a short prologue at the
+top of the request dispatcher, `netlink_handle_message()`. The
+`switch (request->type)` body is byte-identical to the previous code. Only its
+entry (`} else switch`) and the ACK/enqueue epilogue changed. ChatGPT's
+current route-selector work inside `netlink_build_route_query()` does not
+overlap.
+
+### Tests (Assignment 2)
+
+- `tests/netlink_transport.c`: 50/50 on Linux 6.18 (gcc and clang) and on
+  the release, GCC-ASan and clang-ASan iSH builds. The previous head
+  `2cf2d88e` fails 18 of the new checks.
+- Private concurrency reproducer: clean in 3/3 GCC-ASan and 3/3 clang-ASan
+  runs.
+- `netlink-ci.yml`, all 14 runnable steps on the full Alpine 3.19 rootfs
+  (BusyBox, iproute2 6.6.0, Nmap) with the release, GCC-ASan and clang-ASan
+  builds: 8 pass unmodified and 6 hit the known IPv6/sshd environment limits,
+  exactly as on the base. Those 6 steps were then rerun with only their
+  IPv6-dependent lines removed, plus a local listener on port 22 for the Nmap
+  stress step. All 6 pass on all three builds with zero ASan reports. That
+  covers every BusyBox and iproute2 IPv4 assertion: link/address/route/rule
+  dumps, ntable/netconf/nexthop/neigh empty dumps, `tc` views, local/main
+  tables, constrained and source lookups, the 20x stress loops, Nmap
+  `--iflist`, and TCP connect scans.
+- Not run: IPv6 assertions (no IPv6 in the audit kernel), macOS/iOS builds,
+  physical iPhone.
 
 ## Side observation (outside scope)
 
