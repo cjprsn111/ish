@@ -573,6 +573,11 @@ jobs:
           reject_route_query source-mismatch-v6 -6 route get ::1 from 2001:db8::1
           reject_route_query ingress route get 127.0.0.1 iif lo
           echo 'PASS: source and ingress constraints are not silently ignored'
+          reject_route_query mark route get 127.0.0.1 mark 1
+          reject_route_query mark-v6 -6 route get ::1 mark 1
+          reject_route_query tos route get 127.0.0.1 tos 0x10
+          reject_route_query fibmatch route get fibmatch 127.0.0.1
+          echo 'PASS: unsupported route policy and FIB selectors are not silently ignored'
 
           if grep -Eq '(^|[[:space:]])[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' iproute2-route-v6.txt; then
             echo 'FAIL: iproute2 -6 route includes IPv4 routes'
