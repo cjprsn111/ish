@@ -348,6 +348,9 @@ jobs:
           run_iproute2 link link
           run_iproute2 link-stats -s link
           run_iproute2 neigh neigh
+          run_iproute2 ntable ntable show
+          run_iproute2 ntable-v4 -4 ntable show
+          run_iproute2 ntable-v6 -6 ntable show
           run_iproute2 netconf netconf show
           run_iproute2 netconf-v4 -4 netconf show
           run_iproute2 netconf-v6 -6 netconf show
@@ -394,14 +397,14 @@ jobs:
           test -f iproute2-neigh.txt
           test ! -s iproute2-neigh.txt
           echo 'PASS: iproute2 neighbor-table dump is empty'
-          for probe in netconf netconf-v4 netconf-v6; do
+          for probe in ntable ntable-v4 ntable-v6 netconf netconf-v4 netconf-v6; do
             test ! -s "iproute2-$probe.txt"
             if grep -Eqi 'RTNETLINK answers:|Cannot open netlink socket|Operation not supported|Dump terminated' "iproute2-$probe.strace"; then
               echo "FAIL: $probe hit a Netlink compatibility error"
               exit 1
             fi
           done
-          echo 'PASS: netconf capability dumps do not invent host settings'
+          echo 'PASS: ntable and netconf capability dumps do not invent host settings'
           for probe in nexthop nexthop-v4 nexthop-v6 nexthop-bucket; do
             test ! -s "iproute2-$probe.txt"
             if grep -Eqi 'RTNETLINK answers:|Cannot open netlink socket|Operation not supported' "iproute2-$probe.strace"; then
