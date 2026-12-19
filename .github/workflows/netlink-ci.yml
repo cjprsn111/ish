@@ -389,7 +389,8 @@ jobs:
           fi
           echo 'PASS: iproute2 link statistics view completes with named interfaces'
           test -f iproute2-neigh.txt
-          echo 'PASS: iproute2 neighbor-table dump completed'
+          test ! -s iproute2-neigh.txt
+          echo 'PASS: iproute2 neighbor-table dump is empty'
           for probe in nexthop nexthop-v4 nexthop-v6 nexthop-bucket; do
             test ! -s "iproute2-$probe.txt"
             if grep -Eqi 'RTNETLINK answers:|Cannot open netlink socket|Operation not supported' "iproute2-$probe.strace"; then
@@ -417,6 +418,7 @@ jobs:
             timeout 20s ./build/ish -f netlink-rootfs /sbin/tc "$@" show \
               >"tc-$name.txt" 2>"tc-$name.strace"
             cat "tc-$name.txt" || true
+            test ! -s "tc-$name.txt"
             tail -n 120 "tc-$name.strace" || true
             if grep -Eqi 'RTNETLINK answers:|Cannot open netlink socket|Operation not supported|Not supported' "tc-$name.strace"; then
               echo "FAIL: tc $* show hit a Netlink compatibility error"
@@ -432,6 +434,7 @@ jobs:
           timeout 20s ./build/ish -f netlink-rootfs /sbin/tc actions list action gact \
             >tc-action.txt 2>tc-action.strace
           cat tc-action.txt || true
+          test ! -s tc-action.txt
           tail -n 120 tc-action.strace || true
           if grep -Eqi 'RTNETLINK answers:|Cannot open netlink socket|Operation not supported|Not supported' tc-action.strace; then
             echo 'FAIL: tc actions list action gact hit a Netlink compatibility error'
@@ -452,6 +455,23 @@ jobs:
             exit 1
           fi
           echo 'PASS: loopback routes are classified in the local table'
+          # No local route (including assigned non-loopback addresses) may
+          # leak into main; no synthetic default may appear in local.
+          for family in v4 v6; do
+            if grep -Eq '^local([[:space:]]|$)' "iproute2-route-main-$family.txt"; then
+              echo "FAIL: local route leaked into $family main table"
+              exit 1
+            fi
+            if grep -Eq '^default([[:space:]]|$)' "iproute2-route-local-$family.txt"; then
+              echo "FAIL: default route leaked into $family local table"
+              exit 1
+            fi
+            if [ "$(grep -Ec '^default([[:space:]]|$)' "iproute2-route-main-$family.txt" || true)" -gt 1 ]; then
+              echo "FAIL: multiple synthetic default routes in $family main table"
+              exit 1
+            fi
+          done
+          echo 'PASS: local/main tables remain isolated with at most one default per family'
 
           # Every IPv4 address visible in the guest should also have an
           # exact local host route, including non-loopback addresses.
