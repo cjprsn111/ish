@@ -1183,8 +1183,40 @@ static int netlink_add_local_host_route(struct netlink_builder *b, uint32_t seq,
     return netlink_add_attr(b, start, RTA_PREFSRC_, addr, addr_len);
 }
 
+// A short legacy rtgenmsg carries only a family. Full rtmsg dump
+// requests may select a table via rtm_table or a 32-bit RTA_TABLE.
+static int netlink_route_dump_table(const struct nlmsghdr_ *request,
+        uint32_t *table) {
+    *table = 0;
+    if (request->len < sizeof(*request) + sizeof(struct rtmsg_))
+        return 0;
+    const struct rtmsg_ *req = (const void *) (request + 1);
+    *table = req->table;
+    size_t off = sizeof(*request) + sizeof(*req);
+    while (off < request->len) {
+        size_t remaining = request->len - off;
+        if (remaining < sizeof(struct rtattr_))
+            return _EINVAL;
+        const struct rtattr_ *attr = (const void *) ((const uint8_t *) request + off);
+        if (attr->len < sizeof(*attr) || attr->len > remaining)
+            return _EINVAL;
+        if (attr->type == 15 /* RTA_TABLE */) {
+            if (attr->len != sizeof(*attr) + sizeof(*table))
+                return _EINVAL;
+            memcpy(table, attr + 1, sizeof(*table));
+        }
+        off += NL_ALIGN(attr->len);
+    }
+    return 0;
+}
+
 static int netlink_build_route_dump(struct netlink_builder *b, uint32_t seq,
-        uint8_t requested_family) {
+        uint8_t requested_family, uint32_t requested_table) {
+    bool include_local = requested_table == 0 || requested_table == RT_TABLE_LOCAL_;
+    bool include_main = requested_table == 0 || requested_table == RT_TABLE_MAIN_;
+    // The virtual model has no other populated routing tables.
+    if (!include_local && !include_main)
+        return 0;
     struct ifaddrs *ifap;
     if (getifaddrs(&ifap) < 0)
         return errno_map();
@@ -1237,13 +1269,13 @@ static int netlink_build_route_dump(struct netlink_builder *b, uint32_t seq,
         // A point-to-point netmask describes neither a verified peer nor
         // a shared on-link network. Also avoid manufacturing a second
         // default route from a /0 interface mask.
-        if (!is_loopback || prefix != addr_len * 8) {
+        if (include_local && (!is_loopback || prefix != addr_len * 8)) {
             err = netlink_add_local_host_route(b, seq, fake_family, index,
                     addr, addr_len);
             if (err < 0) break;
         }
-        if (prefix == 0 || (!is_loopback &&
-                    ((ifa->ifa_flags & IFF_POINTOPOINT) || prefix == addr_len * 8)))
+        if (prefix == 0 || (is_loopback ? !include_local : !include_main) ||
+                (!is_loopback && ((ifa->ifa_flags & IFF_POINTOPOINT) || prefix == addr_len * 8)))
             continue;
 
         size_t start = netlink_start_msg(b, RTM_NEWROUTE_, NLM_F_MULTI_, seq,
@@ -1268,9 +1300,9 @@ static int netlink_build_route_dump(struct netlink_builder *b, uint32_t seq,
     }
     freeifaddrs(ifap);
 
-    if (err >= 0 && (requested_family == 0 || requested_family == AF_INET_))
+    if (err >= 0 && include_main && (requested_family == 0 || requested_family == AF_INET_))
         err = netlink_add_default_route(b, seq, AF_INET_);
-    if (err >= 0 && (requested_family == 0 || requested_family == AF_INET6_))
+    if (err >= 0 && include_main && (requested_family == 0 || requested_family == AF_INET6_))
         err = netlink_add_default_route(b, seq, AF_INET6_);
 
     return err;
@@ -1374,11 +1406,15 @@ static int netlink_handle_message(struct fd *fd,
         }
         case RTM_GETROUTE_: {
             if ((request->flags & NLM_F_DUMP_) != 0) {
-                // rtnetlink dump requests use struct rtgenmsg, whose only
-                // payload field is the one-byte address family.
+                // Preserve short rtgenmsg requests while honoring table
+                // selectors in full rtmsg dump requests.
                 uint8_t requested_family = request->len > sizeof(*request)
                     ? *((const uint8_t *) data + sizeof(*request)) : 0;
-                err = netlink_build_route_dump(&b, request->seq, requested_family);
+                uint32_t requested_table;
+                err = netlink_route_dump_table(request, &requested_table);
+                if (err >= 0)
+                    err = netlink_build_route_dump(&b, request->seq,
+                            requested_family, requested_table);
                 if (err >= 0) err = netlink_add_done(&b, request->seq);
             } else {
                 err = netlink_build_route_query(&b, request, data, len);
