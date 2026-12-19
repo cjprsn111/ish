@@ -786,6 +786,28 @@ static int netlink_build_route_query(struct netlink_builder *b,
     return 0;
 }
 
+// Each assigned address is a host route in Linux's local table, even
+// when its connected prefix belongs to the main table.
+static int netlink_add_local_host_route(struct netlink_builder *b, uint32_t seq,
+        uint8_t family, unsigned index, const uint8_t *addr, size_t addr_len) {
+    size_t start = netlink_start_msg(b, RTM_NEWROUTE_, NLM_F_MULTI_, seq,
+            sizeof(struct rtmsg_));
+    if (start == SIZE_MAX)
+        return _ENOMEM;
+    struct rtmsg_ *route = netlink_payload(b, start);
+    route->family = family;
+    route->dst_len = addr_len * 8;
+    route->table = RT_TABLE_LOCAL_;
+    route->protocol = RTPROT_KERNEL_;
+    route->scope = RT_SCOPE_HOST_;
+    route->type = RTN_LOCAL_;
+    int err = netlink_add_attr(b, start, RTA_DST_, addr, addr_len);
+    if (err < 0) return err;
+    err = netlink_add_attr(b, start, RTA_OIF_, &index, sizeof(index));
+    if (err < 0) return err;
+    return netlink_add_attr(b, start, RTA_PREFSRC_, addr, addr_len);
+}
+
 static int netlink_build_route_dump(struct netlink_builder *b, uint32_t seq,
         uint8_t requested_family) {
     struct ifaddrs *ifap;
@@ -819,6 +841,22 @@ static int netlink_build_route_dump(struct netlink_builder *b, uint32_t seq,
         for (size_t i = 0; i < addr_len; i++)
             network[i] = addr[i] & mask[i];
         unsigned prefix = netlink_prefix_bits(mask, addr_len);
+        bool is_loopback = (ifa->ifa_flags & IFF_LOOPBACK) != 0;
+        const uint8_t zero[16] = {};
+        if (memcmp(addr, zero, addr_len) == 0)
+            continue;
+
+        // A point-to-point netmask describes neither a verified peer nor
+        // a shared on-link network. Also avoid manufacturing a second
+        // default route from a /0 interface mask.
+        if (!is_loopback || prefix != addr_len * 8) {
+            err = netlink_add_local_host_route(b, seq, fake_family, index,
+                    addr, addr_len);
+            if (err < 0) break;
+        }
+        if (prefix == 0 || (!is_loopback &&
+                    ((ifa->ifa_flags & IFF_POINTOPOINT) || prefix == addr_len * 8)))
+            continue;
 
         size_t start = netlink_start_msg(b, RTM_NEWROUTE_, NLM_F_MULTI_, seq,
                 sizeof(struct rtmsg_));
@@ -826,7 +864,6 @@ static int netlink_build_route_dump(struct netlink_builder *b, uint32_t seq,
         struct rtmsg_ *route = netlink_payload(b, start);
         route->family = fake_family;
         route->dst_len = prefix;
-        bool is_loopback = (ifa->ifa_flags & IFF_LOOPBACK) != 0;
         route->table = is_loopback ? RT_TABLE_LOCAL_ : RT_TABLE_MAIN_;
         route->protocol = RTPROT_KERNEL_;
         route->scope = is_loopback ? RT_SCOPE_HOST_ : RT_SCOPE_LINK_;
