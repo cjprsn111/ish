@@ -27,6 +27,7 @@
 
 #define SOCKET_TYPE_MASK 0xf
 #define SO_BINDTODEVICE_ 25
+#define UIO_MAXIOV_ 1024
 
 const struct fd_ops socket_fdops;
 
@@ -2215,6 +2216,10 @@ int_t sys_sendmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     struct msghdr_ msg_fake;
     if (user_get(msghdr_addr, msg_fake))
         return _EFAULT;
+    // Linux rejects more than UIO_MAXIOV iovecs with EMSGSIZE. Check before
+    // the iovec arrays below are sized from this guest-supplied count.
+    if (msg_fake.msg_iovlen > UIO_MAXIOV_)
+        return _EMSGSIZE;
 
     if (is_virtual_netlink(sock)) {
         if (msg_fake.msg_iovlen == 0)
@@ -2391,6 +2396,10 @@ int_t sys_recvmsg(fd_t sock_fd, addr_t msghdr_addr, int_t flags) {
     struct msghdr_ msg_fake;
     if (user_get(msghdr_addr, msg_fake))
         return _EFAULT;
+    // Linux rejects more than UIO_MAXIOV iovecs with EMSGSIZE. Check before
+    // the iovec arrays below are sized from this guest-supplied count.
+    if (msg_fake.msg_iovlen > UIO_MAXIOV_)
+        return _EMSGSIZE;
 
     if (is_virtual_netlink(sock)) {
         if (msg_fake.msg_iovlen == 0)
