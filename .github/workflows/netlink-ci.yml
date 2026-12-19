@@ -484,6 +484,13 @@ jobs:
           done
           echo 'PASS: local/main tables remain isolated with at most one default per family'
 
+          # Public route probes must never turn the host loopback into a default.
+          if grep -Eq '^default([[:space:]]|$).* dev lo([[:space:]]|$)' iproute2-route-main-v4.txt iproute2-route-main-v6.txt; then
+            echo 'FAIL: synthetic default route attributed to loopback'
+            exit 1
+          fi
+          echo 'PASS: synthetic defaults never use the host loopback'
+
           # Every IPv4 address visible in the guest should also have an
           # exact local host route, including non-loopback addresses.
           awk '$1 == "inet" {split($2, a, "/"); print a[1]}' iproute2-addr-v4.txt |
@@ -522,6 +529,15 @@ jobs:
           grep -Fq 'dev lo' iproute2-get-v4.txt
           grep -Fq '::1' iproute2-get-v6.txt
           grep -Fq 'dev lo' iproute2-get-v6.txt
+
+          # UDP source selection does not establish a destination-specific
+          # next hop; never present a guessed default gateway as one.
+          if grep -Eq '(^|[[:space:]])via[[:space:]]' iproute2-get-public-v4.txt iproute2-get-v4.txt iproute2-get-v6.txt; then
+            echo 'FAIL: destination query reported an unverified gateway'
+            exit 1
+          fi
+          grep -Eq '^local[[:space:]]' iproute2-get-v6.txt
+          echo 'PASS: route lookups omit unverified gateways and classify IPv6 loopback as local'
 
           if grep -Eq '(^|[[:space:]])[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' iproute2-route-v6.txt; then
             echo 'FAIL: iproute2 -6 route includes IPv4 routes'
