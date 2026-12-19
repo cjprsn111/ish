@@ -757,6 +757,10 @@ static bool netlink_route_is_loopback(unsigned ifindex) {
     return loopback;
 }
 
+// Linux UAPI route-query selectors not represented by a host UDP probe.
+#define RTA_MARK_ 16
+#define RTM_F_FIB_MATCH_ 0x2000
+
 static int netlink_build_route_query(struct netlink_builder *b,
         const struct nlmsghdr_ *request, const uint8_t *request_data,
         size_t request_len) {
@@ -776,6 +780,8 @@ static int netlink_build_route_query(struct netlink_builder *b,
     uint8_t requested_src[16] = {};
     uint32_t requested_iif = 0;
     uint32_t requested_oif = 0;
+    uint32_t requested_mark = 0;
+    bool have_mark = false;
     while (off < request->len) {
         size_t remaining = request->len - off;
         if (remaining < sizeof(struct rtattr_))
@@ -801,6 +807,11 @@ static int netlink_build_route_query(struct netlink_builder *b,
             if (attr->len != sizeof(*attr) + sizeof(requested_oif))
                 return _EINVAL;
             memcpy(&requested_oif, attr + 1, sizeof(requested_oif));
+        } else if (attr->type == RTA_MARK_) {
+            if (have_mark || attr->len != sizeof(*attr) + sizeof(requested_mark))
+                return _EINVAL;
+            memcpy(&requested_mark, attr + 1, sizeof(requested_mark));
+            have_mark = true;
         }
         // A final attribute may omit its trailing alignment padding.
         off += NL_ALIGN(attr->len);
@@ -811,6 +822,11 @@ static int netlink_build_route_query(struct netlink_builder *b,
     // A local UDP probe cannot represent a forwarded packet's ingress.
     // Likewise, source prefixes are not exact local socket addresses.
     if (requested_iif != 0 || (have_src && req->src_len != addr_len * 8))
+        return _EOPNOTSUPP;
+    // The default probe cannot evaluate Linux firewall marks, non-default
+    // traffic classes, or return the full matched FIB entry. Do not silently
+    // report an unconstrained host result for these requests.
+    if (requested_mark != 0 || req->tos != 0 || (req->flags & RTM_F_FIB_MATCH_) != 0)
         return _EOPNOTSUPP;
 
     unsigned index = 0;
