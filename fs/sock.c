@@ -732,7 +732,8 @@ static bool netlink_route_is_loopback(unsigned ifindex) {
 static int netlink_build_route_query(struct netlink_builder *b,
         const struct nlmsghdr_ *request, const uint8_t *request_data,
         size_t request_len) {
-    if (request_len < sizeof(*request) + sizeof(struct rtmsg_))
+    if (request->len < sizeof(*request) + sizeof(struct rtmsg_) ||
+            request->len > request_len)
         return _EINVAL;
     const struct rtmsg_ *req = (const void *) (request_data + sizeof(*request));
     size_t addr_len = req->family == AF_INET_ ? 4 :
@@ -742,18 +743,31 @@ static int netlink_build_route_query(struct netlink_builder *b,
 
     uint8_t dst[16] = {};
     size_t off = sizeof(*request) + sizeof(*req);
-    while (off + sizeof(struct rtattr_) <= request->len && off + sizeof(struct rtattr_) <= request_len) {
+    bool have_dst = false;
+    while (off < request->len) {
+        size_t remaining = request->len - off;
+        if (remaining < sizeof(struct rtattr_))
+            return _EINVAL;
         const struct rtattr_ *attr = (const void *) (request_data + off);
-        if (attr->len < sizeof(*attr) || off + attr->len > request_len)
-            break;
-        if (attr->type == RTA_DST_ && attr->len >= sizeof(*attr) + addr_len)
+        if (attr->len < sizeof(*attr) || attr->len > remaining)
+            return _EINVAL;
+        if (attr->type == RTA_DST_) {
+            if (attr->len != sizeof(*attr) + addr_len)
+                return _EINVAL;
             memcpy(dst, attr + 1, addr_len);
+            have_dst = true;
+        }
+        // A final attribute may omit its trailing alignment padding.
         off += NL_ALIGN(attr->len);
     }
+    if (req->dst_len > addr_len * 8 || (req->dst_len != 0 && !have_dst))
+        return _EINVAL;
 
     unsigned index = 0;
     uint8_t src[16] = {};
     int probe = netlink_probe_route(req->family, dst, &index, src);
+    if (probe < 0)
+        return probe;
 
     size_t start = netlink_start_msg(b, RTM_NEWROUTE_, 0, request->seq,
             sizeof(struct rtmsg_));
@@ -762,28 +776,27 @@ static int netlink_build_route_query(struct netlink_builder *b,
     struct rtmsg_ *route = netlink_payload(b, start);
     route->family = req->family;
     route->dst_len = req->dst_len;
-    bool is_local = probe >= 0 && netlink_route_is_loopback(index);
+    // The probe has matched the selected source to an assigned host
+    // interface. A query to that exact address is also a local route,
+    // even if the source interface itself is not loopback.
+    bool is_local = netlink_route_is_loopback(index) ||
+                    memcmp(dst, src, addr_len) == 0;
     route->table = is_local ? RT_TABLE_LOCAL_ : RT_TABLE_MAIN_;
     route->protocol = is_local ? RTPROT_KERNEL_ : RTPROT_BOOT_;
     route->scope = is_local ? RT_SCOPE_HOST_ : RT_SCOPE_UNIVERSE_;
-    route->type = probe < 0 ? RTN_UNREACHABLE_ :
-                  is_local ? RTN_LOCAL_ : RTN_UNICAST_;
+    route->type = is_local ? RTN_LOCAL_ : RTN_UNICAST_;
 
-    if (probe >= 0) {
-        int err = netlink_add_attr(b, start, RTA_DST_, dst, addr_len);
-        if (err < 0) return err;
-        err = netlink_add_attr(b, start, RTA_OIF_, &index, sizeof(index));
-        if (err < 0) return err;
-        err = netlink_add_attr(b, start, RTA_PREFSRC_, src, addr_len);
-        if (err < 0) return err;
+    int err = netlink_add_attr(b, start, RTA_DST_, dst, addr_len);
+    if (err < 0) return err;
+    err = netlink_add_attr(b, start, RTA_OIF_, &index, sizeof(index));
+    if (err < 0) return err;
 
-        // UDP connect establishes the host-selected source/interface, not
-        // the destination-specific next hop. A default gateway on the same
-        // interface is not proof of that next hop (VPNs and more specific
-        // routes may differ). Omit the unverified gateway from point queries;
-        // default-route dumps still expose the Darwin gateway when available.
-    }
-    return 0;
+    // UDP connect establishes the host-selected source/interface, not
+    // the destination-specific next hop. A default gateway on the same
+    // interface is not proof of that next hop (VPNs and more specific
+    // routes may differ). Omit the unverified gateway from point queries;
+    // default-route dumps still expose the Darwin gateway when available.
+    return netlink_add_attr(b, start, RTA_PREFSRC_, src, addr_len);
 }
 
 // Each assigned address is a host route in Linux's local table, even

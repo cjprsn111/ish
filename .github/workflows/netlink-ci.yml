@@ -449,6 +449,17 @@ jobs:
             fi
           done
           echo 'PASS: assigned IPv4 addresses have exact local host routes'
+
+          # Exact-address lookups must also be classified as local, not
+          # merely the routes for those addresses in the dump.
+          awk '$1 == "inet" {split($2, a, "/"); print a[1]}' iproute2-addr-v4.txt |
+          while IFS= read -r addr; do
+            timeout 20s ./build/ish -f netlink-rootfs /sbin/ip route get "$addr" \
+              >iproute2-get-assigned.txt 2>iproute2-get-assigned.strace
+            cat iproute2-get-assigned.txt
+            grep -Eq '^local[[:space:]]' iproute2-get-assigned.txt
+          done
+          echo 'PASS: assigned IPv4 address queries are classified as local'
           grep -Eq '^1\.1\.1\.1([[:space:]]|$)' iproute2-get-public-v4.txt
           grep -Eq 'dev [^ ]+' iproute2-get-public-v4.txt
           grep -Eq 'src [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' iproute2-get-public-v4.txt
