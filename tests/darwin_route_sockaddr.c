@@ -42,5 +42,22 @@ int main(void) {
     b[16]=0; assert(!extract(b,32,both,V4,out));
     b[16]=16; b[17]=V6; assert(!extract(b,32,both,V4,out));
     b[17]=V4; b[4]=1; assert(!extract(b,32,both,V4,out));
-    puts("PASS: Darwin IPv4/IPv6 sockaddr alignment and length validation");
+    // Zero destination alone is not enough to distinguish /0 from
+    // a more specific zero-based prefix such as 0.0.0.0/1 or ::/1.
+    uint8_t mask[28] = {0};
+    assert(!darwin_route_is_default_mask(NULL,V4,4,4));
+    assert(darwin_route_is_default_mask(mask,V4,4,4));
+    assert(darwin_route_is_default_mask(mask,V6,8,16));
+    mask[0]=5; mask[4]=0x80;
+    assert(!darwin_route_is_default_mask(mask,V4,4,4));
+    mask[4]=0;
+    assert(darwin_route_is_default_mask(mask,V4,4,4));
+    mask[0]=9; mask[8]=0x80;
+    assert(!darwin_route_is_default_mask(mask,V6,8,16));
+    mask[8]=0; mask[1]=V6;
+    assert(darwin_route_is_default_mask(mask,V6,8,16));
+    assert(!darwin_route_is_default_mask(mask,V4,4,4));
+    mask[0]=28; mask[23]=1;
+    assert(!darwin_route_is_default_mask(mask,V6,8,16));
+    puts("PASS: Darwin IPv4/IPv6 sockaddr alignment, length and default-mask validation");
 }

@@ -35,4 +35,22 @@ static inline bool darwin_route_has_address(const uint8_t *sa,
         sa[0] >= 2 && sa[1] == family;
 }
 
+// Darwin can compress a zero netmask to a zero-length sockaddr. A missing
+// mask is different: it does not establish a /0 network. The parser above
+// has already checked the sockaddr's declared length and padding.
+static inline bool darwin_route_is_default_mask(const uint8_t *sa,
+        uint8_t family, size_t offset, size_t size) {
+    if (sa == NULL)
+        return false;
+    if (sa[0] == 0)
+        return true;
+    if (sa[0] < 2 || (sa[1] != 0 && sa[1] != family))
+        return false;
+    for (size_t i = 0; i < size && offset + i < sa[0]; i++) {
+        if (sa[offset + i] != 0)
+            return false;
+    }
+    return true;
+}
+
 #endif

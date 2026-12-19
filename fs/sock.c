@@ -565,10 +565,14 @@ static int netlink_probe_route(uint8_t fake_family, const void *dst,
 // iPhoneOS does not expose <net/route.h> to applications, but the routing
 // sysctl uses this stable Darwin routing-message ABI.
 #define DARWIN_RTM_VERSION 5
+#define DARWIN_RTF_UP 0x1
 #define DARWIN_RTF_GATEWAY 0x2
 #define DARWIN_RTF_HOST 0x4
+#define DARWIN_RTF_REJECT 0x8
+#define DARWIN_RTF_BLACKHOLE 0x1000
 #define DARWIN_RTAX_DST 0
 #define DARWIN_RTAX_GATEWAY 1
+#define DARWIN_RTAX_NETMASK 2
 
 struct darwin_rt_metrics {
     uint32_t locks;
@@ -635,8 +639,10 @@ static int netlink_host_default_gateway(uint8_t fake_family, unsigned ifindex,
         remaining -= rtm->msglen;
 
         if (rtm->version != DARWIN_RTM_VERSION ||
-                (rtm->flags & DARWIN_RTF_GATEWAY) == 0 ||
-                (rtm->flags & DARWIN_RTF_HOST) != 0 ||
+                (rtm->flags & (DARWIN_RTF_UP | DARWIN_RTF_GATEWAY)) !=
+                    (DARWIN_RTF_UP | DARWIN_RTF_GATEWAY) ||
+                (rtm->flags & (DARWIN_RTF_HOST | DARWIN_RTF_REJECT |
+                    DARWIN_RTF_BLACKHOLE)) != 0 ||
                 (ifindex != 0 && rtm->index != ifindex))
             continue;
 
@@ -650,7 +656,8 @@ static int netlink_host_default_gateway(uint8_t fake_family, unsigned ifindex,
         size_t addr_len = family == AF_INET ? sizeof(struct in_addr) :
                           sizeof(struct in6_addr);
         if (!darwin_route_has_address(addrs[DARWIN_RTAX_DST], family, offset, addr_len) ||
-                !darwin_route_has_address(addrs[DARWIN_RTAX_GATEWAY], family, offset, addr_len))
+                !darwin_route_has_address(addrs[DARWIN_RTAX_GATEWAY], family, offset, addr_len) ||
+                !darwin_route_is_default_mask(addrs[DARWIN_RTAX_NETMASK], family, offset, addr_len))
             continue;
         const uint8_t zero[16] = {};
         if (memcmp(addrs[DARWIN_RTAX_DST] + offset, zero, addr_len) == 0 &&
