@@ -945,7 +945,7 @@ static int netlink_host_default_gateway(uint8_t fake_family, unsigned ifindex,
 static bool netlink_route_is_loopback(unsigned ifindex);
 
 static int netlink_add_default_route(struct netlink_builder *b, uint32_t seq,
-        uint8_t family) {
+        uint8_t family, uint32_t requested_oif) {
     uint8_t probe_dst[16] = {};
     size_t addr_len;
 
@@ -964,7 +964,8 @@ static int netlink_add_default_route(struct netlink_builder *b, uint32_t seq,
     unsigned index = 0;
     uint8_t src[16] = {};
     if (netlink_probe_route(family, probe_dst, &index, src) < 0 ||
-            netlink_route_is_loopback(index))
+            netlink_route_is_loopback(index) ||
+            (requested_oif != 0 && requested_oif != index))
         return 0;
 
     size_t start = netlink_start_msg(b, RTM_NEWROUTE_, NLM_F_MULTI_, seq,
@@ -1184,14 +1185,24 @@ static int netlink_add_local_host_route(struct netlink_builder *b, uint32_t seq,
 }
 
 // A short legacy rtgenmsg carries only a family. Full rtmsg dump
-// requests may select a table via rtm_table or a 32-bit RTA_TABLE.
-static int netlink_route_dump_table(const struct nlmsghdr_ *request,
-        uint32_t *table) {
-    *table = 0;
+// requests may select a table, protocol, route type or output interface.
+struct netlink_route_filter {
+    uint32_t table;
+    uint32_t oif;
+    uint8_t protocol;
+    uint8_t type;
+};
+
+static int netlink_route_dump_filter(const struct nlmsghdr_ *request,
+        struct netlink_route_filter *filter) {
+    *filter = (struct netlink_route_filter) {};
     if (request->len < sizeof(*request) + sizeof(struct rtmsg_))
         return 0;
     const struct rtmsg_ *req = (const void *) (request + 1);
-    *table = req->table;
+    filter->table = req->table;
+    filter->protocol = req->protocol;
+    filter->type = req->type;
+    bool have_oif = false;
     size_t off = sizeof(*request) + sizeof(*req);
     while (off < request->len) {
         size_t remaining = request->len - off;
@@ -1201,21 +1212,40 @@ static int netlink_route_dump_table(const struct nlmsghdr_ *request,
         if (attr->len < sizeof(*attr) || attr->len > remaining)
             return _EINVAL;
         if (attr->type == 15 /* RTA_TABLE */) {
-            if (attr->len != sizeof(*attr) + sizeof(*table))
+            if (attr->len != sizeof(*attr) + sizeof(filter->table))
                 return _EINVAL;
-            memcpy(table, attr + 1, sizeof(*table));
+            memcpy(&filter->table, attr + 1, sizeof(filter->table));
+        } else if (attr->type == RTA_OIF_) {
+            if (attr->len != sizeof(*attr) + sizeof(filter->oif))
+                return _EINVAL;
+            memcpy(&filter->oif, attr + 1, sizeof(filter->oif));
+            have_oif = true;
         }
         off += NL_ALIGN(attr->len);
+    }
+    if (have_oif) {
+        char name[IFNAMSIZ];
+        if (filter->oif == 0 || if_indextoname(filter->oif, name) == NULL)
+            return _ENODEV;
     }
     return 0;
 }
 
+static bool netlink_route_matches(const struct netlink_route_filter *filter,
+        uint8_t protocol, uint8_t type) {
+    return (filter->protocol == 0 || filter->protocol == protocol) &&
+            (filter->type == 0 || filter->type == type);
+}
+
 static int netlink_build_route_dump(struct netlink_builder *b, uint32_t seq,
-        uint8_t requested_family, uint32_t requested_table) {
-    bool include_local = requested_table == 0 || requested_table == RT_TABLE_LOCAL_;
-    bool include_main = requested_table == 0 || requested_table == RT_TABLE_MAIN_;
+        uint8_t requested_family, const struct netlink_route_filter *filter) {
+    bool include_local = filter->table == 0 || filter->table == RT_TABLE_LOCAL_;
+    bool include_main = filter->table == 0 || filter->table == RT_TABLE_MAIN_;
+    bool local_kernel = include_local && netlink_route_matches(filter, RTPROT_KERNEL_, RTN_LOCAL_);
+    bool main_kernel = include_main && netlink_route_matches(filter, RTPROT_KERNEL_, RTN_UNICAST_);
+    bool main_boot = include_main && netlink_route_matches(filter, RTPROT_BOOT_, RTN_UNICAST_);
     // The virtual model has no other populated routing tables.
-    if (!include_local && !include_main)
+    if (!local_kernel && !main_kernel && !main_boot)
         return 0;
     struct ifaddrs *ifap;
     if (getifaddrs(&ifap) < 0)
@@ -1231,7 +1261,7 @@ static int netlink_build_route_dump(struct netlink_builder *b, uint32_t seq,
         if (fake_family == 0 || (requested_family != 0 && requested_family != fake_family))
             continue;
         unsigned index = if_nametoindex(ifa->ifa_name);
-        if (index == 0)
+        if (index == 0 || (filter->oif != 0 && filter->oif != index))
             continue;
 
         size_t addr_len = family == AF_INET ? 4 : 16;
@@ -1269,12 +1299,12 @@ static int netlink_build_route_dump(struct netlink_builder *b, uint32_t seq,
         // A point-to-point netmask describes neither a verified peer nor
         // a shared on-link network. Also avoid manufacturing a second
         // default route from a /0 interface mask.
-        if (include_local && (!is_loopback || prefix != addr_len * 8)) {
+        if (local_kernel && (!is_loopback || prefix != addr_len * 8)) {
             err = netlink_add_local_host_route(b, seq, fake_family, index,
                     addr, addr_len);
             if (err < 0) break;
         }
-        if (prefix == 0 || (is_loopback ? !include_local : !include_main) ||
+        if (prefix == 0 || (is_loopback ? !local_kernel : !main_kernel) ||
                 (!is_loopback && ((ifa->ifa_flags & IFF_POINTOPOINT) || prefix == addr_len * 8)))
             continue;
 
@@ -1300,10 +1330,10 @@ static int netlink_build_route_dump(struct netlink_builder *b, uint32_t seq,
     }
     freeifaddrs(ifap);
 
-    if (err >= 0 && include_main && (requested_family == 0 || requested_family == AF_INET_))
-        err = netlink_add_default_route(b, seq, AF_INET_);
-    if (err >= 0 && include_main && (requested_family == 0 || requested_family == AF_INET6_))
-        err = netlink_add_default_route(b, seq, AF_INET6_);
+    if (err >= 0 && main_boot && (requested_family == 0 || requested_family == AF_INET_))
+        err = netlink_add_default_route(b, seq, AF_INET_, filter->oif);
+    if (err >= 0 && main_boot && (requested_family == 0 || requested_family == AF_INET6_))
+        err = netlink_add_default_route(b, seq, AF_INET6_, filter->oif);
 
     return err;
 }
@@ -1410,11 +1440,11 @@ static int netlink_handle_message(struct fd *fd,
                 // selectors in full rtmsg dump requests.
                 uint8_t requested_family = request->len > sizeof(*request)
                     ? *((const uint8_t *) data + sizeof(*request)) : 0;
-                uint32_t requested_table;
-                err = netlink_route_dump_table(request, &requested_table);
+                struct netlink_route_filter filter;
+                err = netlink_route_dump_filter(request, &filter);
                 if (err >= 0)
                     err = netlink_build_route_dump(&b, request->seq,
-                            requested_family, requested_table);
+                            requested_family, &filter);
                 if (err >= 0) err = netlink_add_done(&b, request->seq);
             } else {
                 err = netlink_build_route_query(&b, request, data, len);
