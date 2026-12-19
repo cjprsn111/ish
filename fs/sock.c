@@ -772,6 +772,9 @@ static int netlink_build_route_query(struct netlink_builder *b,
     uint8_t dst[16] = {};
     size_t off = sizeof(*request) + sizeof(*req);
     bool have_dst = false;
+    bool have_src = false;
+    uint8_t requested_src[16] = {};
+    uint32_t requested_iif = 0;
     uint32_t requested_oif = 0;
     while (off < request->len) {
         size_t remaining = request->len - off;
@@ -785,6 +788,15 @@ static int netlink_build_route_query(struct netlink_builder *b,
                 return _EINVAL;
             memcpy(dst, attr + 1, addr_len);
             have_dst = true;
+        } else if (attr->type == RTA_SRC_) {
+            if (have_src || attr->len != sizeof(*attr) + addr_len)
+                return _EINVAL;
+            memcpy(requested_src, attr + 1, addr_len);
+            have_src = true;
+        } else if (attr->type == RTA_IIF_) {
+            if (attr->len != sizeof(*attr) + sizeof(requested_iif))
+                return _EINVAL;
+            memcpy(&requested_iif, attr + 1, sizeof(requested_iif));
         } else if (attr->type == RTA_OIF_) {
             if (attr->len != sizeof(*attr) + sizeof(requested_oif))
                 return _EINVAL;
@@ -793,8 +805,13 @@ static int netlink_build_route_query(struct netlink_builder *b,
         // A final attribute may omit its trailing alignment padding.
         off += NL_ALIGN(attr->len);
     }
-    if (req->dst_len > addr_len * 8 || (req->dst_len != 0 && !have_dst))
+    if (req->dst_len > addr_len * 8 || (req->dst_len != 0 && !have_dst) ||
+            req->src_len > addr_len * 8 || (req->src_len != 0 && !have_src))
         return _EINVAL;
+    // A local UDP probe cannot represent a forwarded packet's ingress.
+    // Likewise, source prefixes are not exact local socket addresses.
+    if (requested_iif != 0 || (have_src && req->src_len != addr_len * 8))
+        return _EOPNOTSUPP;
 
     unsigned index = 0;
     uint8_t src[16] = {};
@@ -806,6 +823,10 @@ static int netlink_build_route_query(struct netlink_builder *b,
     // through a different interface as if the constraint had been honored.
     if (requested_oif != 0 && requested_oif != index)
         return _EOPNOTSUPP;
+    // An unconstrained host probe can only verify the source it selected.
+    // Do not claim that a different requested source was honored.
+    if (have_src && memcmp(requested_src, src, addr_len) != 0)
+        return _EOPNOTSUPP;
 
     size_t start = netlink_start_msg(b, RTM_NEWROUTE_, 0, request->seq,
             sizeof(struct rtmsg_));
@@ -814,6 +835,7 @@ static int netlink_build_route_query(struct netlink_builder *b,
     struct rtmsg_ *route = netlink_payload(b, start);
     route->family = req->family;
     route->dst_len = req->dst_len;
+    route->src_len = have_src ? req->src_len : 0;
     // The probe has matched the selected source to an assigned host
     // interface. A query to that exact address is also a local route,
     // even if the source interface itself is not loopback.
@@ -826,6 +848,10 @@ static int netlink_build_route_query(struct netlink_builder *b,
 
     int err = netlink_add_attr(b, start, RTA_DST_, dst, addr_len);
     if (err < 0) return err;
+    if (have_src) {
+        err = netlink_add_attr(b, start, RTA_SRC_, requested_src, addr_len);
+        if (err < 0) return err;
+    }
     err = netlink_add_attr(b, start, RTA_OIF_, &index, sizeof(index));
     if (err < 0) return err;
 
