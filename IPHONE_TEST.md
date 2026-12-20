@@ -109,46 +109,55 @@ Validated on a non-jailbroken iPhone over cellular/5G:
 - `nmap -sT -sV -sC -Pn -n -p 22,80,443 127.0.0.1` completes successfully, confirming TCP-connect scanning, service detection, and NSE script loading together.
 - `ss -ltnp` maps a guest BusyBox listener back to its guest PID and file descriptor through the CJ-Netlink procfs socket tables.
 
-The next candidate also removes the noisy `NETLINK_SOCK_DIAG` open warning, reports TCP listeners as `LISTEN`, and installs the CJ Nmap wrapper so commands that would otherwise silently choose root-mode SYN scanning default to `-sT` on stock iOS.
+Subsequent candidates also remove the noisy `NETLINK_SOCK_DIAG` open warning, reports TCP listeners as `LISTEN`, and installs the CJ Nmap wrapper so commands that would otherwise silently choose root-mode SYN scanning default to `-sT` on stock iOS.
 
 ## Real-device observations to capture
 
 The earlier cellular checkpoint above does not validate a newly built IPA. For each new candidate, record its commit, iOS version, iPhone model, transport (Wi-Fi or cellular), VPN state, and whether the device has working IPv4/IPv6 connectivity. Test without changing system network settings other than selecting the transport. When possible, use the same candidate for both tests.
 
-Capture a separate read-only transcript for each transport after toolkit setup. Set `label=wifi` or `label=cellular` as appropriate:
+Capture a separate read-only transcript for each transport after toolkit setup. Set `label=wifi` or `label=cellular` as appropriate and replace `REPLACE_WITH_BUILD_COMMIT` with the full commit from the candidate's build-info file (not the current GitHub branch head). Each report includes that revision and transport; timestamped filenames and no-clobber mode preserve earlier observations:
 
 ```sh
 label=wifi
-report="cj-netlink-$label.txt"
+build_commit=REPLACE_WITH_BUILD_COMMIT
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+report="cj-netlink-$label-$stamp.txt"
 (
-  run() {
-    printf '\n$ %s\n' "$*"
-    "$@"
-    rc=$?
-    printf 'exit=%s\n' "$rc"
-  }
-  date -u
-  run ip -V
-  run ip addr
-  run ip link
-  run ip -4 route show table main
-  run ip -4 route show table local
-  run ip -6 route show table main
-  run ip -6 route show table local
-  run ip -4 rule
-  run ip -6 rule
-  run ip neigh
-  run ip -4 netconf show
-  run ip -6 netconf show
-  run ip nexthop list
-  run ip route get 1.1.1.1
-  run ip -6 route get 2606:4700:4700::1111
-  run ip route get 127.0.0.1
-  run ip -6 route get ::1
-  run nmap --iflist
-  run nmap -sT -Pn -n -p 22,80,443 127.0.0.1
-) > "$report" 2>&1
-printf 'Saved %s\n' "$report"
+  set -C
+  {
+    printf 'transport=%s\nbuild_commit=%s\n' "$label" "$build_commit"
+    run() {
+      printf '\n$ %s\n' "$*"
+      "$@"
+      rc=$?
+      printf 'exit=%s\n' "$rc"
+    }
+    date -u
+    run ip -V
+    run ip addr
+    run ip link
+    run ip -4 route show table main
+    run ip -4 route show table local
+    run ip -6 route show table main
+    run ip -6 route show table local
+    run ip -4 rule
+    run ip -6 rule
+    run ip neigh
+    run ip -4 netconf show
+    run ip -6 netconf show
+    run ip nexthop list
+    run ip -4 route show cache
+    run ip -6 route show cache
+    run ip -4 route show table main proto kernel
+    run ip -6 route show table main proto kernel
+    run ip route get 1.1.1.1
+    run ip -6 route get 2606:4700:4700::1111
+    run ip route get 127.0.0.1
+    run ip -6 route get ::1
+    run nmap --iflist
+    run nmap -sT -Pn -n -p 22,80,443 127.0.0.1
+  } > "$report" 2>&1 && printf 'Saved %s\n' "$report"
+)
 ```
 
 The route lookups select a source/interface without sending a scan to the public destination. An IPv6 public lookup can legitimately fail on an IPv4-only connection; note the error rather than treating it as a universal regression. The Nmap scan targets only loopback. Review the transcript locally and redact addresses, MAC addresses, hostnames, and other identifying information before sharing. Keep the original build-info and checksum with the private results.
