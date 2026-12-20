@@ -402,3 +402,92 @@ of this branch. Likely a missing futex operation. Worth its own issue.
 ## Integration review — December 19, 2026
 
 The contributor's Assignment 2 results above describe its original branch, not the integrated build. The integration replays the pinned queue, batch, framing, control-message and port-ID changes while preserving the stable route-query selectors. It deliberately defers F8 blocking receive: `f_get()` returns an unretained descriptor after dropping the file-table lock, so sleeping on its condition variable could extend the lifetime race with a concurrent last close. Empty guest receives therefore retain EAGAIN until an independently reviewed lifetime repair. Native regression tests still require EINTR for a blocking receive, and the guest test explicitly checks the deferred behavior. The integration also exposes and clears the pending queue-overrun error through SO_ERROR, with poll and queued-data regression coverage. Full integrated CI, Netlink E2E and iPhone Candidate are required before promotion. The original contributor branch is not modified.
+
+## Assignment 3: non-dump RTM_GETLINK and unique port IDs
+
+Branch `CJ-Netlink-claude-assignment3`, based on `CJ-Netlink-validation` at
+`d0ffbad4`. It builds on the integration (blocking receive stays deferred) and
+does not modify `CJ-Netlink-validation`, `CJ-Netlink` or `master`.
+
+### F10: Medium: non-dump RTM_GETLINK returned the whole dump (FIXED)
+
+Every `RTM_GETLINK` request returned the multipart link dump plus
+`NLMSG_DONE`, even without `NLM_F_DUMP`. That included requests for unknown
+links and malformed requests. User-visible effects: `ip link show dev eth0`
+printed `lo` (the dump's first entry), and `ip link show dev nosuch0` printed
+`lo` instead of `Device "nosuch0" does not exist.`.
+
+The doit path now matches Linux 6.18 `rtnl_getlink()`, verified with a native
+i386 probe whose output matches iSH line for line:
+
+| Request | Linux and iSH now |
+| --- | --- |
+| `ifi_index > 0` | one `RTM_NEWLINK`, `nlmsg_flags == 0`, no `NLMSG_DONE` |
+| `+ NLM_F_ACK` | the link, then a separate 36-byte ACK datagram |
+| `IFLA_IFNAME` (with or without NUL) | same, looked up by name |
+| index and name both given | the index wins (a bad name is ignored) |
+| unknown index or name | `-ENODEV`, full request echoed |
+| neither index nor name, or index < 0 | `-EINVAL` |
+| empty `IFLA_IFNAME`, or name > 15 bytes | `-ERANGE` |
+| `ifinfomsg` shorter than 16 bytes | `-EINVAL` |
+| `IFLA_ALT_IFNAME` only | `-ENODEV` (hosts have no alternative names) |
+| `ifi_family`, `IFLA_EXT_MASK` | ignored |
+
+Like `rtnetlink_rcv_msg()`, iSH now also ignores a NETLINK_ROUTE message of
+type ≤ `RTM_MAX` (123 on 6.18) that has no payload byte, dumps included. Only
+`NLM_F_ACK` gets an answer. Types above `RTM_MAX` still get `-EOPNOTSUPP`. The
+dump path is unchanged. Checked with iproute2 6.6.0 and BusyBox:
+`ip link show dev eth0`, `ip -j link show dev eth0`, `ip -s link show dev lo`,
+`ip addr show dev eth0`, `busybox ip link show eth0` and the unknown-device
+errors (exit status 1).
+
+### F11: Medium: Netlink port IDs were not unique (FIXED)
+
+Every socket autobound to the thread group ID, so two sockets of one process
+shared port ID 1. `bind()` never failed, and `connect()` did not autobind. A
+global registry per protocol (as Linux `nl_table` does) now matches Linux
+`netlink_bind()`, `netlink_autobind()` and `netlink_connect()`:
+
+- Autobind takes the tgid if it is free. Otherwise it takes a negative port
+  ID from a rover that starts at a random point in `[INT32_MIN, -4097]`.
+- `bind()` to a port ID in use returns `EADDRINUSE`; `bind(0)` autobinds.
+- A bound socket may rebind only to its own port ID; any other port ID,
+  including 0, returns `EINVAL`.
+- `connect(AF_NETLINK)` autobinds; `connect(AF_UNSPEC)` returns 0.
+- A failed autobind now fails the send.
+- `close` releases the port ID. ROUTE and SOCK_DIAG are separate namespaces;
+  dup and fork share one port ID, and a child's new socket gets the child's
+  tgid.
+
+Locking: `netlink_pid` is written only with `netlink_ports_lock` and then
+`fd->lock` held, so either lock is enough to read it. Nothing takes the
+registry lock while holding `fd->lock`.
+
+### Tests (Assignment 3)
+
+- `tests/netlink_transport.c` adds `test_getlink_doit` and `test_port_ids`
+  (49 checks). No guest-only flag is needed. The interface comes from a dump,
+  so the test also works where loopback is `lo0`.
+  - Linux 6.18: 106/106 (gcc and clang).
+  - iSH with `--ish-nonblocking`: 148/148 on the release, GCC ASan+UBSan and
+    clang ASan+UBSan builds, with no ASan reports and no UBSan reports other
+    than the known `-fsanitize=function` syscall-table noise.
+  - The previous head `d0ffbad4` fails 40 of the new checks.
+- `tests/netlink_concurrency.c`: 3/3 GCC-ASan and 3/3 clang-ASan, with no ASan
+  reports.
+- `netlink-ci.yml` on the full Alpine 3.19 rootfs: the transport step and the
+  8 environment-independent steps pass. The 6 IPv6/sshd-limited steps pass on
+  all three builds after their IPv6 lines are removed and a local port-22
+  listener is added, the same method as before.
+- Not run: IPv6 assertions, macOS/iOS builds, physical iPhone. No device-level
+  claim is made.
+
+### Pre-existing issue seen while testing (not Netlink)
+
+When pid 1 calls `_exit()` while a sibling thread is still running, iSH
+sometimes crashes: `halt_system()` calls `deliver_signal()` on a task whose
+sighand is already freed (SIGSEGV in `pthread_mutex_lock` from
+`kernel/signal.c:95`). `netlink_concurrency` run directly as init hits it in
+about 1 of 10 release runs, on `d0ffbad4` as well (2/20). An occasional exit
+status of 1 after the PASS line comes from the same exit race. Worth its own
+issue; this branch does not change it.
