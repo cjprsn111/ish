@@ -1186,7 +1186,13 @@ static int netlink_add_local_host_route(struct netlink_builder *b, uint32_t seq,
 
 // A short legacy rtgenmsg carries only a family. Full rtmsg dump
 // requests may select a table, protocol, route type or output interface.
+// Linux FIB dump flags; the virtual model has no cached exceptions or
+// prefix-only routes to expose.
+#define RTM_F_CLONED_ 0x200
+#define RTM_F_PREFIX_ 0x800
+
 struct netlink_route_filter {
+    bool empty;
     uint32_t table;
     uint32_t oif;
     uint8_t protocol;
@@ -1199,6 +1205,12 @@ static int netlink_route_dump_filter(const struct nlmsghdr_ *request,
     if (request->len < sizeof(*request) + sizeof(struct rtmsg_))
         return 0;
     const struct rtmsg_ *req = (const void *) (request + 1);
+    // Like Linux's strict FIB dump parser, reject constraints that this
+    // request format cannot represent rather than returning unrelated routes.
+    if (req->dst_len || req->src_len || req->tos || req->scope ||
+            (req->flags & ~(RTM_F_CLONED_ | RTM_F_PREFIX_)))
+        return _EINVAL;
+    filter->empty = (req->flags & (RTM_F_CLONED_ | RTM_F_PREFIX_)) != 0;
     filter->table = req->table;
     filter->protocol = req->protocol;
     filter->type = req->type;
@@ -1220,6 +1232,8 @@ static int netlink_route_dump_filter(const struct nlmsghdr_ *request,
                 return _EINVAL;
             memcpy(&filter->oif, attr + 1, sizeof(filter->oif));
             have_oif = true;
+        } else {
+            return _EINVAL;
         }
         off += NL_ALIGN(attr->len);
     }
@@ -1239,6 +1253,8 @@ static bool netlink_route_matches(const struct netlink_route_filter *filter,
 
 static int netlink_build_route_dump(struct netlink_builder *b, uint32_t seq,
         uint8_t requested_family, const struct netlink_route_filter *filter) {
+    if (filter->empty)
+        return 0;
     bool include_local = filter->table == 0 || filter->table == RT_TABLE_LOCAL_;
     bool include_main = filter->table == 0 || filter->table == RT_TABLE_MAIN_;
     bool local_kernel = include_local && netlink_route_matches(filter, RTPROT_KERNEL_, RTN_LOCAL_);
