@@ -93,6 +93,8 @@ struct nlmsghdr_ {
 #define RTM_GETCHAIN_ 102
 #define RTM_GETNEXTHOP_ 106
 #define RTM_GETNEXTHOPBUCKET_ 118
+// Highest rtnetlink message type of the Linux 6.18 reference kernel.
+#define RTM_MAX_ 123
 
 struct ifinfomsg_ {
     uint8_t family;
@@ -146,6 +148,10 @@ struct rtattr_ {
 #define IFLA_MTU_ 4
 #define IFLA_STATS_ 7
 #define IFLA_OPERSTATE_ 16
+#define IFLA_ALT_IFNAME_ 53
+#define ALTIFNAMSIZ_ 128
+// nla_type(): the attribute type without NLA_F_NESTED/NLA_F_NET_BYTEORDER.
+#define NLA_TYPE_MASK_ 0x3fff
 
 struct rtnl_link_stats_ {
     uint32_t rx_packets;

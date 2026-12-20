@@ -586,13 +586,26 @@ static unsigned netlink_prefix_bits(const uint8_t *mask, size_t len) {
     return bits;
 }
 
-static int netlink_build_links(struct netlink_builder *b, uint32_t seq) {
+// Selects the links netlink_build_links() reports: every link for a dump, or
+// for an RTM_GETLINK doit request the one named by index (if nonzero) or
+// otherwise by name.
+struct netlink_link_filter {
+    unsigned index;
+    const char *name;
+};
+
+// Emits RTM_NEWLINK for each link the filter selects (all if it is NULL).
+// `flags` is NLM_F_MULTI for a dump and 0 for a doit reply, which has
+// exactly one message. Returns the number of links emitted, or an error.
+static int netlink_build_links(struct netlink_builder *b, uint32_t seq,
+        uint16_t flags, const struct netlink_link_filter *filter) {
     struct ifaddrs *ifap;
     if (getifaddrs(&ifap) < 0)
         return errno_map();
 
     unsigned seen[128];
     size_t seen_count = 0;
+    int emitted = 0;
     int err = 0;
     for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
         if (ifa->ifa_name == NULL)
@@ -608,8 +621,13 @@ static int netlink_build_links(struct netlink_builder *b, uint32_t seq) {
             continue;
         if (seen_count < sizeof(seen) / sizeof(seen[0]))
             seen[seen_count++] = index;
+        if (filter != NULL && (filter->index != 0
+                    ? index != filter->index
+                    : strcmp(ifa->ifa_name, filter->name) != 0))
+            continue;
+        emitted++;
 
-        size_t start = netlink_start_msg(b, RTM_NEWLINK_, NLM_F_MULTI_, seq,
+        size_t start = netlink_start_msg(b, RTM_NEWLINK_, flags, seq,
                 sizeof(struct ifinfomsg_));
         if (start == SIZE_MAX) { err = _ENOMEM; break; }
         struct ifinfomsg_ *info = netlink_payload(b, start);
@@ -658,9 +676,74 @@ static int netlink_build_links(struct netlink_builder *b, uint32_t seq) {
             err = netlink_add_attr(b, start, IFLA_STATS_, &stats, sizeof(stats));
             if (err < 0) break;
         }
+        if (filter != NULL)
+            break;
     }
     freeifaddrs(ifap);
-    return err;
+    return err < 0 ? err : emitted;
+}
+
+// Linux IFNAMSIZ: a link name is at most 15 bytes plus its NUL.
+#define IFNAMSIZ_ 16
+
+// RTM_GETLINK without NLM_F_DUMP, as Linux rtnl_getlink() answers it: one
+// RTM_NEWLINK without NLM_F_MULTI and no NLMSG_DONE. The link is chosen by a
+// positive ifi_index, else by IFLA_IFNAME; neither is -EINVAL, and no such
+// link is -ENODEV. ifi_family and attributes other than the names are ignored.
+static int netlink_get_link(struct netlink_builder *b,
+        const struct nlmsghdr_ *request) {
+    if (request->len < sizeof(*request) + sizeof(struct ifinfomsg_))
+        return _EINVAL;
+    const uint8_t *msg = (const uint8_t *) request;
+    const struct ifinfomsg_ *info = (const void *) (msg + sizeof(*request));
+
+    // Attributes are parsed leniently, like nlmsg_parse_deprecated(): a
+    // malformed or truncated trailing attribute ends the list without error.
+    // A later duplicate replaces an earlier one, but each must be valid.
+    char name[IFNAMSIZ_] = "";
+    bool have_name = false;
+    bool have_alt_name = false;
+    size_t off = sizeof(*request) + NL_ALIGN(sizeof(*info));
+    while (off + sizeof(struct rtattr_) <= request->len) {
+        struct rtattr_ attr;
+        memcpy(&attr, msg + off, sizeof(attr));
+        if (attr.len < sizeof(attr) || attr.len > request->len - off)
+            break;
+        const char *data = (const char *) msg + off + sizeof(attr);
+        size_t data_len = attr.len - sizeof(attr);
+        uint16_t type = attr.type & NLA_TYPE_MASK_;
+        if (type == IFLA_IFNAME_ || type == IFLA_ALT_IFNAME_) {
+            // NLA_STRING policy: a trailing NUL is optional and not counted.
+            size_t max = type == IFLA_IFNAME_ ? IFNAMSIZ_ - 1 : ALTIFNAMSIZ_ - 1;
+            size_t str_len = data_len;
+            if (str_len > 0 && data[str_len - 1] == '\0')
+                str_len--;
+            if (data_len == 0 || str_len > max)
+                return _ERANGE;
+            if (type == IFLA_IFNAME_) {
+                str_len = strnlen(data, str_len);
+                memcpy(name, data, str_len);
+                name[str_len] = '\0';
+                have_name = true;
+            } else {
+                // No host link has an alternative name.
+                have_alt_name = true;
+            }
+        }
+        off += NL_ALIGN(attr.len);
+    }
+
+    struct netlink_link_filter filter = {.name = name};
+    if (info->index > 0)
+        filter.index = (unsigned) info->index;
+    else if (!have_name && !have_alt_name)
+        return _EINVAL;
+    else if (!have_name)
+        return _ENODEV;
+    int found = netlink_build_links(b, request->seq, 0, &filter);
+    if (found < 0)
+        return found;
+    return found == 0 ? _ENODEV : 0;
 }
 
 static int netlink_build_addrs(struct netlink_builder *b, uint32_t seq,
@@ -1427,6 +1510,13 @@ static int netlink_handle_message(struct fd *fd,
         // is acknowledged when NLM_F_ACK asks for it.
         skipped = true;
         err = 0;
+    } else if (fd->socket.protocol == NETLINK_ROUTE_ &&
+            request->type <= RTM_MAX_ &&
+            request->len < sizeof(*request) + 1) {
+        // rtnetlink_rcv_msg() ignores a message without even a one-byte
+        // rtgenmsg, dumps included: only NLM_F_ACK gets an answer.
+        skipped = true;
+        err = 0;
     } else if (fd->socket.protocol == NETLINK_SOCK_DIAG_) {
         // ss first prefers NETLINK_SOCK_DIAG and falls back to /proc/net/*
         // when the kernel reports that socket diagnostics are unsupported.
@@ -1438,7 +1528,11 @@ static int netlink_handle_message(struct fd *fd,
         err = _EOPNOTSUPP;
     } else switch (request->type) {
         case RTM_GETLINK_:
-            err = netlink_build_links(&b, request->seq);
+            if ((request->flags & NLM_F_DUMP_) == 0) {
+                err = netlink_get_link(&b, request);
+                break;
+            }
+            err = netlink_build_links(&b, request->seq, NLM_F_MULTI_, NULL);
             if (err >= 0) err = netlink_add_done(&b, request->seq);
             break;
         case RTM_GETADDR_: {
