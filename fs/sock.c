@@ -24,6 +24,7 @@
 #include "fs/real.h"
 #include "fs/sock.h"
 #include "fs/poll.h"
+#include "kernel/random.h"
 #include "debug.h"
 
 #define SOCKET_TYPE_MASK 0xf
@@ -215,13 +216,86 @@ static int netlink_poll_events(struct fd *fd) {
     return events;
 }
 
-// Linux autobinds an unbound netlink socket on its first send, to the
-// sender's thread group ID. getsockname() reports 0 until then.
-static void netlink_autobind(struct fd *fd) {
+// Bound Netlink port IDs, unique per protocol as in Linux's nl_table.
+// netlink_pid of a socket changes only with netlink_ports_lock and then
+// fd->lock held (in that order), so either lock is enough to read it.
+// A socket is listed from the moment it is bound until sock_close().
+static lock_t netlink_ports_lock = LOCK_INITIALIZER;
+static struct fd **netlink_ports;
+static size_t netlink_ports_count;
+static size_t netlink_ports_cap;
+
+// Called with netlink_ports_lock held.
+static bool netlink_port_in_use(int protocol, uint32_t pid) {
+    for (size_t i = 0; i < netlink_ports_count; i++) {
+        struct fd *other = netlink_ports[i];
+        if (other->socket.protocol == protocol &&
+                other->socket.netlink_pid == pid)
+            return true;
+    }
+    return false;
+}
+
+// Binds an unbound socket to pid. Called with netlink_ports_lock held.
+static int netlink_port_insert(struct fd *fd, uint32_t pid) {
+    if (netlink_port_in_use(fd->socket.protocol, pid))
+        return _EADDRINUSE;
+    if (netlink_ports_count == netlink_ports_cap) {
+        size_t cap = netlink_ports_cap ? netlink_ports_cap * 2 : 16;
+        struct fd **ports = realloc(netlink_ports, cap * sizeof(*ports));
+        if (ports == NULL)
+            return _ENOMEM;
+        netlink_ports = ports;
+        netlink_ports_cap = cap;
+    }
+    netlink_ports[netlink_ports_count++] = fd;
     lock(&fd->lock);
-    if (fd->socket.netlink_pid == 0)
-        fd->socket.netlink_pid = current->tgid;
+    fd->socket.netlink_pid = pid;
     unlock(&fd->lock);
+    return 0;
+}
+
+static void netlink_port_remove(struct fd *fd) {
+    lock(&netlink_ports_lock);
+    for (size_t i = 0; i < netlink_ports_count; i++) {
+        if (netlink_ports[i] == fd) {
+            netlink_ports[i] = netlink_ports[--netlink_ports_count];
+            break;
+        }
+    }
+    unlock(&netlink_ports_lock);
+}
+
+// Linux netlink_autobind(): the thread group ID if it is free, else a
+// negative port ID from a rover that starts at a random point in
+// [INT32_MIN, -4097] and counts down. Called with netlink_ports_lock held.
+static int netlink_autobind_locked(struct fd *fd) {
+    static int32_t rover = -4096;
+    uint32_t pid = (uint32_t) current->tgid;
+    for (int tries = 0; netlink_port_in_use(fd->socket.protocol, pid); tries++) {
+        if (tries > 1000)
+            return _EADDRINUSE;
+        if (rover == -4096) {
+            uint32_t r = 0;
+            get_random((char *) &r, sizeof(r));
+            rover = INT32_MIN + (int32_t) (r % (uint32_t) (-4096 - (int64_t) INT32_MIN));
+        } else if (rover >= -4096) {
+            rover = -4097;
+        }
+        pid = (uint32_t) rover--;
+    }
+    return netlink_port_insert(fd, pid);
+}
+
+// Linux autobinds an unbound netlink socket on its first send or connect.
+// getsockname() reports 0 until then.
+static int netlink_autobind(struct fd *fd) {
+    lock(&netlink_ports_lock);
+    int err = 0;
+    if (fd->socket.netlink_pid == 0)
+        err = netlink_autobind_locked(fd);
+    unlock(&netlink_ports_lock);
+    return err;
 }
 
 // Takes the next datagram for a receive call, honouring MSG_PEEK.
@@ -1662,7 +1736,9 @@ static int netlink_handle_message(struct fd *fd,
 // message longer than what remains, ends processing silently. Only allocation
 // failure is reported to the sender.
 static int netlink_handle_request(struct fd *fd, const void *data, size_t len) {
-    netlink_autobind(fd);
+    int bind_err = netlink_autobind(fd);
+    if (bind_err < 0)
+        return bind_err;
     if (len == 0)
         return _ENODATA;
     size_t off = 0;
@@ -2030,12 +2106,27 @@ int_t sys_bind(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
             return _EFAULT;
         if (nl.family != AF_NETLINK_)
             return _EINVAL;
-        // Binding port ID 0 autobinds to the thread group ID, as on Linux.
-        lock(&sock->lock);
-        sock->socket.netlink_pid = nl.pid != 0 ? nl.pid : (uint32_t) current->tgid;
-        sock->socket.netlink_groups = nl.groups;
-        unlock(&sock->lock);
-        return 0;
+        // As Linux netlink_bind(): a bound socket may only "rebind" to its
+        // own port ID (to change groups); an unbound one takes the requested
+        // port ID if it is free, or autobinds for port ID 0.
+        lock(&netlink_ports_lock);
+        int err = 0;
+        uint32_t bound = sock->socket.netlink_pid;
+        if (bound != 0) {
+            if (nl.pid != bound)
+                err = _EINVAL;
+        } else if (nl.pid != 0) {
+            err = netlink_port_insert(sock, nl.pid);
+        } else {
+            err = netlink_autobind_locked(sock);
+        }
+        if (err == 0) {
+            lock(&sock->lock);
+            sock->socket.netlink_groups = nl.groups;
+            unlock(&sock->lock);
+        }
+        unlock(&netlink_ports_lock);
+        return err;
     }
 
     struct sockaddr_max_ sockaddr;
@@ -2082,12 +2173,18 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
         return _EBADF;
 
     if (is_virtual_netlink(sock)) {
-        if (sockaddr_len < sizeof(struct sockaddr_nl_))
+        // Linux netlink_connect(): AF_UNSPEC disconnects; connecting
+        // autobinds an unbound socket.
+        uint16_t family;
+        if (sockaddr_len < sizeof(family))
             return _EINVAL;
-        struct sockaddr_nl_ nl;
-        if (user_read(sockaddr_addr, &nl, sizeof(nl)))
+        if (user_read(sockaddr_addr, &family, sizeof(family)))
             return _EFAULT;
-        return nl.family == AF_NETLINK_ ? 0 : _EINVAL;
+        if (family == 0 /* AF_UNSPEC */)
+            return 0;
+        if (family != AF_NETLINK_ || sockaddr_len < sizeof(struct sockaddr_nl_))
+            return _EINVAL;
+        return netlink_autobind(sock);
     }
 
     struct sockaddr_max_ sockaddr;
@@ -3379,6 +3476,7 @@ out:
 
 static int sock_close(struct fd *fd) {
     if (is_virtual_netlink(fd)) {
+        netlink_port_remove(fd);
         netlink_clear_queue(fd);
         return 0;
     }
