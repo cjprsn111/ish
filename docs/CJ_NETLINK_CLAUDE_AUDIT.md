@@ -63,8 +63,9 @@ Line numbers refer to `fs/sock.c` after this branch's fixes.
   another had just freed.
 - **Reproduction (high level):** two guest threads use one `NETLINK_ROUTE`
   socket at the same time, one sending requests and one receiving replies,
-  under an ASan build of iSH. The exact trigger program was given to the
-  repository owner privately and is not in this public report.
+  under an ASan build of iSH. The trigger program is
+  `tests/netlink_concurrency.c`, published at the repository owner's request
+  once the fix was integrated; its header has the build and run commands.
 - **Expected:** no host memory errors (Linux serializes via the socket queue).
 - **Actual (base):** ASan `heap-use-after-free` in `sys_recvfrom` and
   `attempting double-free` in `netlink_clear_response`, in 3/3 runs.
@@ -78,8 +79,8 @@ Line numbers refer to `fs/sock.c` after this branch's fixes.
 - **Behaviour note:** a non-peek receive that faults while copying to the guest
   now discards the datagram, as Linux does (`skb_free_datagram` runs whether
   or not the copy fails). Previously the datagram was kept.
-- **Coverage:** with the fix, the private stress test is clean in 6/6 GCC-ASan
-  and 3/3 clang-ASan runs; the base fails 3/3. `tests/netlink_transport.c`
+- **Coverage:** with the fix, `tests/netlink_concurrency.c` is clean in 6/6
+  GCC-ASan and 3/3 clang-ASan runs; the base fails 3/3. `tests/netlink_transport.c`
   covers the peek/truncate/scatter/read/dup paths touched by the refactor.
 
 ### F2 — High — Guest-controlled iovec count sizes host stack arrays (FIXED)
