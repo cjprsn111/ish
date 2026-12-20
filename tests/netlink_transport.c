@@ -810,6 +810,62 @@ static void test_route_dump_selectors(void) {
     close(fd);
 }
 
+// Full route dump headers must not silently ignore unsupported constraints.
+static void test_route_dump_headers(void) {
+    int fd = nl_socket();
+    char buf[4096];
+    unsigned seq = 6400;
+    for (int family = AF_INET; family <= AF_INET6; family += AF_INET6 - AF_INET) {
+        for (int scenario = 0; scenario < 9; scenario++) {
+            struct {
+                struct nlmsghdr h;
+                struct rtmsg r;
+                struct rtattr a;
+                uint32_t value;
+            } req = {0};
+            req.h.nlmsg_len = NLMSG_LENGTH(sizeof(req.r));
+            req.h.nlmsg_type = RTM_GETROUTE;
+            req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+            req.h.nlmsg_seq = ++seq;
+            req.r.rtm_family = family;
+            switch (scenario) {
+            case 0: req.r.rtm_dst_len = 1; break;
+            case 1: req.r.rtm_src_len = 1; break;
+            case 2: req.r.rtm_tos = 16; break;
+            case 3: req.r.rtm_scope = RT_SCOPE_LINK; break;
+            case 4: req.r.rtm_flags = 0x80000000u; break;
+            case 5:
+                req.a.rta_type = RTA_PRIORITY;
+                req.a.rta_len = RTA_LENGTH(sizeof(req.value));
+                req.h.nlmsg_len += req.a.rta_len;
+                break;
+            case 6: req.r.rtm_flags = RTM_F_CLONED; break;
+            case 7: req.r.rtm_flags = RTM_F_PREFIX; break;
+            case 8: req.r.rtm_flags = RTM_F_CLONED | RTM_F_PREFIX; break;
+            }
+            ssize_t sent = send(fd, &req, req.h.nlmsg_len, 0);
+            ssize_t n = recv_dgram(fd, buf, sizeof(buf));
+            int ok;
+            if (scenario < 6) {
+                ok = is_error_dgram(buf, n, seq, -EINVAL);
+            } else {
+                size_t pos = 0;
+                struct nlmsghdr *h = n > 0 ? next_msg(buf, n, &pos) : NULL;
+                int status = -1;
+                if (h && h->nlmsg_len >= NLMSG_LENGTH(sizeof(status)))
+                    memcpy(&status, NLMSG_DATA(h), sizeof(status));
+                ok = h && h->nlmsg_type == NLMSG_DONE &&
+                    h->nlmsg_seq == seq && (h->nlmsg_flags & NLM_F_MULTI) &&
+                    status == 0 && next_msg(buf, n, &pos) == NULL;
+            }
+            CHECK(sent == (ssize_t) req.h.nlmsg_len && ok &&
+                    recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN,
+                    "route dump family %d header/attribute scenario %d", family, scenario);
+        }
+    }
+    close(fd);
+}
+
 int main(int argc, char **argv) {
     int expect_blocking = 1;
     if (argc == 2 && strcmp(argv[1], "--ish-nonblocking") == 0)
@@ -831,6 +887,7 @@ int main(int argc, char **argv) {
         test_route_get_headers();
         test_route_dump_tables();
         test_route_dump_selectors();
+        test_route_dump_headers();
     }
     if (failures != 0) {
         printf("FAIL: %d netlink transport check(s) failed\n", failures);
