@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define REPLY_LEN ((ssize_t) NLMSG_LENGTH(sizeof(struct nlmsgerr)))
@@ -866,6 +867,258 @@ static void test_route_dump_headers(void) {
     close(fd);
 }
 
+// RTM_GETLINK without NLM_F_DUMP, as Linux rtnl_getlink() answers it.
+struct link_req {
+    struct nlmsghdr h;
+    struct ifinfomsg i;
+    char attrs[64];
+};
+
+static size_t link_request(struct link_req *r, unsigned seq, int flags,
+        int index, const char *name, size_t name_len) {
+    memset(r, 0, sizeof(*r));
+    r->h.nlmsg_type = RTM_GETLINK;
+    r->h.nlmsg_flags = NLM_F_REQUEST | flags;
+    r->h.nlmsg_seq = seq;
+    r->i.ifi_index = index;
+    size_t len = NLMSG_LENGTH(sizeof(r->i));
+    if (name != NULL) {
+        struct rtattr *a = (void *) ((char *) r + NLMSG_ALIGN(len));
+        a->rta_type = IFLA_IFNAME;
+        a->rta_len = RTA_LENGTH(name_len);
+        memcpy(RTA_DATA(a), name, name_len);
+        len = NLMSG_ALIGN(len) + RTA_ALIGN(a->rta_len);
+    }
+    r->h.nlmsg_len = len;
+    return len;
+}
+
+static void send_len(int fd, const void *req, size_t len) {
+    if (send(fd, req, len, 0) != (ssize_t) len) {
+        perror("send");
+        _exit(2);
+    }
+}
+
+// Finds the index and name of the first link a dump reports.
+static int first_link(int fd, char *name, size_t name_size) {
+    struct dump_req r = dump_request(RTM_GETLINK, 0, 900);
+    send_len(fd, &r, r.h.nlmsg_len);
+    static char buf[65536];
+    int index = 0;
+    for (;;) {
+        ssize_t n = recv_dgram(fd, buf, sizeof(buf));
+        if (n <= 0)
+            break;
+        size_t off = 0;
+        struct nlmsghdr *h;
+        int done = 0;
+        while ((h = next_msg(buf, n, &off)) != NULL) {
+            if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR)
+                done = 1;
+            if (h->nlmsg_type != RTM_NEWLINK || index != 0)
+                continue;
+            struct ifinfomsg *i = NLMSG_DATA(h);
+            int al = (int) h->nlmsg_len - (int) NLMSG_LENGTH(sizeof(*i));
+            for (struct rtattr *a = IFLA_RTA(i); RTA_OK(a, al); a = RTA_NEXT(a, al)) {
+                if (a->rta_type == IFLA_IFNAME) {
+                    snprintf(name, name_size, "%s", (char *) RTA_DATA(a));
+                    index = i->ifi_index;
+                }
+            }
+        }
+        if (done)
+            break;
+    }
+    return index;
+}
+
+// One datagram holding exactly one non-multipart RTM_NEWLINK for `index`.
+static int is_single_link(const char *buf, ssize_t n, unsigned seq, int index) {
+    const struct nlmsghdr *h = (const void *) buf;
+    if (n < (ssize_t) NLMSG_LENGTH(sizeof(struct ifinfomsg)) ||
+            h->nlmsg_type != RTM_NEWLINK || h->nlmsg_seq != seq ||
+            h->nlmsg_flags != 0 || NLMSG_ALIGN(h->nlmsg_len) < (size_t) n)
+        return 0;
+    const struct ifinfomsg *i = NLMSG_DATA(h);
+    return i->ifi_index == index;
+}
+
+static void expect_error(int fd, const void *req, size_t len, unsigned seq,
+        int error, const char *what) {
+    char buf[512];
+    send_len(fd, req, len);
+    ssize_t n = recv_dgram(fd, buf, sizeof(buf));
+    const struct nlmsgerr *e = as_error(buf, n);
+    CHECK(is_error_dgram(buf, n, seq, error) && e->msg.nlmsg_len == len,
+            "%s: NLMSG_ERROR %d echoing the request (got n=%zd error=%d)",
+            what, error, n, e != NULL ? e->error : 0);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(n == -EAGAIN, "%s: nothing else is queued (got %zd)", what, n);
+}
+
+static void test_getlink_doit(void) {
+    int fd = nl_socket();
+    char name[IFNAMSIZ] = "";
+    int index = first_link(fd, name, sizeof(name));
+    CHECK(index > 0 && name[0] != '\0', "a link dump reports a first link (%d %s)", index, name);
+    if (index <= 0) {
+        close(fd);
+        return;
+    }
+    static char buf[65536];
+    struct link_req r;
+    ssize_t n;
+
+    size_t len = link_request(&r, 910, 0, index, NULL, 0);
+    send_len(fd, &r, len);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(is_single_link(buf, n, 910, index), "GETLINK by index: one RTM_NEWLINK without NLM_F_MULTI");
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(n == -EAGAIN, "GETLINK by index: no NLMSG_DONE follows (got %zd)", n);
+
+    len = link_request(&r, 911, NLM_F_ACK, index, NULL, 0);
+    send_len(fd, &r, len);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(is_single_link(buf, n, 911, index), "GETLINK by index + NLM_F_ACK: the link first");
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(is_error_dgram(buf, n, 911, 0) && n == REPLY_LEN, "GETLINK + NLM_F_ACK: then its own ACK datagram");
+    CHECK(recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN, "GETLINK + NLM_F_ACK: nothing else");
+
+    len = link_request(&r, 912, 0, 0, name, strlen(name) + 1);
+    send_len(fd, &r, len);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(is_single_link(buf, n, 912, index), "GETLINK by IFLA_IFNAME %s", name);
+    CHECK(recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN, "GETLINK by name: nothing else");
+
+    len = link_request(&r, 913, 0, 0, name, strlen(name));
+    send_len(fd, &r, len);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(is_single_link(buf, n, 913, index), "GETLINK by IFLA_IFNAME without a trailing NUL");
+
+    len = link_request(&r, 914, 0, index, "nosuch0", 8);
+    send_len(fd, &r, len);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(is_single_link(buf, n, 914, index), "GETLINK: a positive ifi_index takes precedence over IFLA_IFNAME");
+
+    len = link_request(&r, 915, 0, 0x7ffffff0, NULL, 0);
+    expect_error(fd, &r, len, 915, -ENODEV, "GETLINK unknown index");
+    len = link_request(&r, 916, NLM_F_ACK, 0, "nosuch0", 8);
+    expect_error(fd, &r, len, 916, -ENODEV, "GETLINK unknown name + NLM_F_ACK");
+    len = link_request(&r, 917, 0, 0x7ffffff0, name, strlen(name) + 1);
+    expect_error(fd, &r, len, 917, -ENODEV, "GETLINK unknown index with a valid name");
+    len = link_request(&r, 918, 0, 0, NULL, 0);
+    expect_error(fd, &r, len, 918, -EINVAL, "GETLINK without index or name");
+    len = link_request(&r, 919, 0, -1, NULL, 0);
+    expect_error(fd, &r, len, 919, -EINVAL, "GETLINK with a negative index");
+    len = link_request(&r, 920, 0, 0, "abcdefghijklmnop", 16);
+    expect_error(fd, &r, len, 920, -ERANGE, "GETLINK with a 16-byte name");
+    len = link_request(&r, 921, 0, 0, "", 0);
+    expect_error(fd, &r, len, 921, -ERANGE, "GETLINK with an empty IFLA_IFNAME");
+    len = link_request(&r, 922, 0, 0, "abcdefghijklmno", 16);
+    expect_error(fd, &r, len, 922, -ENODEV, "GETLINK with a 15-byte unknown name");
+    len = link_request(&r, 923, 0, index, NULL, 0);
+    r.h.nlmsg_len = len = NLMSG_HDRLEN + 8;
+    expect_error(fd, &r, len, 923, -EINVAL, "GETLINK with a short ifinfomsg");
+
+    // rtnetlink ignores a message without a payload byte, dumps included.
+    len = link_request(&r, 924, 0, 0, NULL, 0);
+    r.h.nlmsg_len = len = NLMSG_HDRLEN;
+    send_len(fd, &r, len);
+    CHECK(recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN, "header-only GETLINK gets no reply");
+    r.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    send_len(fd, &r, len);
+    CHECK(recv_dgram(fd, buf, sizeof(buf)) == -EAGAIN, "header-only GETLINK dump gets no reply");
+    r.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    send_len(fd, &r, len);
+    n = recv_dgram(fd, buf, sizeof(buf));
+    CHECK(is_error_dgram(buf, n, 924, 0) && n == REPLY_LEN, "header-only GETLINK + NLM_F_ACK is only acknowledged");
+    close(fd);
+}
+
+static unsigned port_of(int fd) {
+    struct sockaddr_nl a;
+    socklen_t len = sizeof(a);
+    memset(&a, 0, sizeof(a));
+    if (getsockname(fd, (struct sockaddr *) &a, &len) < 0)
+        return 0xffffffffu;
+    return a.nl_pid;
+}
+
+static int bind_port(int fd, unsigned pid) {
+    struct sockaddr_nl a;
+    memset(&a, 0, sizeof(a));
+    a.nl_family = AF_NETLINK;
+    a.nl_pid = pid;
+    return bind(fd, (struct sockaddr *) &a, sizeof(a)) == 0 ? 0 : -errno;
+}
+
+static void test_port_ids(void) {
+    char buf[256];
+    unsigned pid = (unsigned) getpid();
+    // An arbitrary positive port ID no process is likely to own.
+    unsigned port = 0x6e6c0000u | (pid & 0xffffu);
+
+    int a = nl_socket(), b = nl_socket();
+    send_noop(a, 1001);
+    send_noop(b, 1002);
+    CHECK(port_of(a) == pid, "first socket autobinds to the process ID (got %u)", port_of(a));
+    CHECK((int) port_of(b) <= -4097, "second socket autobinds to a negative port ID (got %d)", (int) port_of(b));
+    ssize_t n = recv_dgram(b, buf, sizeof(buf));
+    CHECK(n > 0 && ((struct nlmsghdr *) buf)->nlmsg_pid == port_of(b), "replies are addressed to the negative port ID");
+    recv_dgram(a, buf, sizeof(buf));
+    int c = nl_socket();
+    CHECK(bind_port(c, pid) == -EADDRINUSE, "bind to an autobound port ID is EADDRINUSE");
+    CHECK(bind_port(c, port_of(b)) == -EADDRINUSE, "bind to a negative autobound port ID is EADDRINUSE");
+    CHECK(bind_port(c, 0) == 0 && (int) port_of(c) <= -4097, "bind(0) while the process ID is taken autobinds negative (got %d)", (int) port_of(c));
+    int d = dup(b);
+    CHECK(port_of(d) == port_of(b), "dup shares the port ID");
+    close(d);
+    close(a);
+    close(b);
+    close(c);
+
+    a = nl_socket();
+    b = nl_socket();
+    CHECK(bind_port(a, port) == 0 && port_of(a) == port, "explicit bind to a free port ID");
+    CHECK(bind_port(b, port) == -EADDRINUSE, "explicit bind to a used port ID is EADDRINUSE");
+    CHECK(bind_port(a, port + 1) == -EINVAL, "rebinding to another port ID is EINVAL");
+    CHECK(bind_port(a, 0) == -EINVAL, "rebinding a bound socket to 0 is EINVAL");
+    CHECK(bind_port(a, port) == 0, "rebinding to the same port ID succeeds");
+    send_noop(a, 1003);
+    CHECK(port_of(a) == port, "sending does not change an explicit port ID");
+    recv_dgram(a, buf, sizeof(buf));
+    int diag = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
+    CHECK(diag >= 0 && bind_port(diag, port) == 0, "NETLINK_SOCK_DIAG has its own port ID namespace");
+    if (diag >= 0)
+        close(diag);
+    close(a);
+    CHECK(bind_port(b, port) == 0, "close releases the port ID");
+    close(b);
+
+    a = nl_socket();
+    struct sockaddr_nl to;
+    memset(&to, 0, sizeof(to));
+    to.nl_family = AF_NETLINK;
+    CHECK(connect(a, (struct sockaddr *) &to, sizeof(to)) == 0 && port_of(a) == pid, "connect autobinds (got %u)", port_of(a));
+    struct sockaddr unspec;
+    memset(&unspec, 0, sizeof(unspec));
+    unspec.sa_family = AF_UNSPEC;
+    CHECK(connect(a, &unspec, sizeof(unspec)) == 0 && port_of(a) == pid, "connect(AF_UNSPEC) keeps the port ID");
+
+    pid_t child = fork();
+    if (child == 0) {
+        int x = nl_socket();
+        send_noop(x, 1004);
+        int ok = port_of(a) == pid && port_of(x) == (unsigned) getpid();
+        _exit(ok ? 0 : 1);
+    }
+    int status = 0;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "fork: the child shares the port ID; its new socket gets the child's process ID");
+    close(a);
+}
+
 int main(int argc, char **argv) {
     int expect_blocking = 1;
     if (argc == 2 && strcmp(argv[1], "--ish-nonblocking") == 0)
@@ -881,6 +1134,8 @@ int main(int argc, char **argv) {
     test_control_and_errors();
     test_blocking_and_port_id(expect_blocking);
     test_dumps();
+    test_getlink_doit();
+    test_port_ids();
     test_overrun(expect_blocking);
     test_pending_socket_error(expect_blocking);
     if (!expect_blocking) {
