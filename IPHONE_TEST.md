@@ -115,14 +115,25 @@ Subsequent candidates also remove the noisy `NETLINK_SOCK_DIAG` open warning, re
 
 The earlier cellular checkpoint above does not validate a newly built IPA. For each new candidate, record its commit, iOS version, iPhone model, transport (Wi-Fi or cellular), VPN state, and whether the device has working IPv4/IPv6 connectivity. Test without changing system network settings other than selecting the transport. When possible, use the same candidate for both tests.
 
-Capture a separate read-only transcript for each transport after toolkit setup. Set `label=wifi` or `label=cellular` as appropriate and replace `REPLACE_WITH_BUILD_COMMIT` with the full commit from the candidate's build-info file (not the current GitHub branch head). Each report includes that revision and transport; timestamped filenames and no-clobber mode preserve earlier observations:
+Capture a separate read-only transcript for each transport after toolkit setup. Set `label=wifi` or `label=cellular` as appropriate and replace `REPLACE_WITH_BUILD_COMMIT` with the full commit from the candidate's build-info file (not the current GitHub branch head). Each report includes that revision and transport; timestamped filenames and no-clobber mode preserve earlier observations. Invalid transport labels or abbreviated/placeholder revisions are rejected before creating a report:
 
 ```sh
-label=wifi
-build_commit=REPLACE_WITH_BUILD_COMMIT
-stamp=$(date -u +%Y%m%dT%H%M%SZ)
-report="cj-netlink-$label-$stamp.txt"
 (
+  label=wifi
+  build_commit=REPLACE_WITH_BUILD_COMMIT
+  case "$label" in
+    wifi|cellular) ;;
+    *) printf 'Invalid transport: use wifi or cellular.\n' >&2; exit 2 ;;
+  esac
+  case "$build_commit" in
+    ''|*[!0123456789abcdefABCDEF]*) printf 'Use the full build commit from build-info.\n' >&2; exit 2 ;;
+  esac
+  if [ "${#build_commit}" -ne 40 ]; then
+    printf 'Use the full 40-character build commit from build-info.\n' >&2
+    exit 2
+  fi
+  stamp=$(date -u +%Y%m%dT%H%M%SZ) || exit 1
+  report="cj-netlink-$label-$stamp.txt"
   set -C
   {
     printf 'transport=%s\nbuild_commit=%s\n' "$label" "$build_commit"
